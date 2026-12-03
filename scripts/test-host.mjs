@@ -20,7 +20,7 @@ import { readFileSync } from 'node:fs'
 
 import {
   API_PREFIX, createAssetResolver, createHandler, createYoudaoLoginManager, createYoudaoStore,
-  launchYoudaoLoginBrowser,
+  launchYoudaoLoginBrowser, extractWordsFromApi,
 } from '../index.js'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -483,9 +483,11 @@ console.log('\n[7] 词库缺失与禁用')
         const limit = Number(parsed.searchParams.get('limit') ?? '0')
         const offset = Number(parsed.searchParams.get('offset') ?? '0')
         const slice = pages.slice(offset, offset + limit)
+        // itemList 是有道 webapi v2 在 2026-12 的现形；mock 跟着真实响应走，
+        // 这样整条同步链路都在测真实 schema（曾经因为只认 list/words 而误报「接口改版」）。
         return fakeRes(200, JSON.stringify({
           code: 0, msg: 'SUCCESS',
-          data: { total: pages.length, list: slice },
+          data: { total: pages.length, itemList: slice },
         }))
       }
       if (u.includes('/wordbook/wordlist')) return fakeRes(200, '<html><body>无词</body></html>')
@@ -748,6 +750,15 @@ console.log('\n[7] 词库缺失与禁用')
   } finally {
     await brokenServer.close()
   }
+
+  console.log('\n[8.1b] 有道 webapi 响应形态兼容')
+
+  const realShape = { code: 0, msg: 'SUCCESS', data: { total: 1, itemList: [{ word: 'decrypt', trans: 'vt.译电文' }] } }
+  const realWords = extractWordsFromApi(realShape)
+  record('data.itemList（2026-12 现形）能取到词',
+    realWords.length === 1 && realWords[0].head === 'decrypt', JSON.stringify(realWords))
+  const oldShape = { code: 0, data: { list: [{ word: 'legacy' }] } }
+  record('data.list（旧形态）仍兼容', extractWordsFromApi(oldShape)[0]?.head === 'legacy')
 
   console.log('\n[8.2] 有道同步：限速与超时')
 

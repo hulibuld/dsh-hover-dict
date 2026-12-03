@@ -1702,7 +1702,9 @@ function looksLikeLoginRedirect(status, location) {
 export function apiWordContainer(json) {
   const data = json?.data ?? json
   if (Array.isArray(data)) return data
-  for (const key of ['list', 'words', 'wordList', 'data']) {
+  // itemList 是有道 webapi v2 在 2026-12 的现形：{"code":0,"data":{"total":449,"itemList":[...]}}。
+  // 之前的 list/words/wordList 是更早的猜测；一起留着兼容旧响应。
+  for (const key of ['itemList', 'list', 'words', 'wordList', 'items', 'records', 'rows', 'data']) {
     if (Array.isArray(data?.[key])) return data[key]
   }
   return null
