@@ -14,6 +14,7 @@
 
 import {
   loadUx, saveUx, DEFAULT_APPEARANCE, DEFAULT_MARK_COLOR, MARK_COLOR_PRESETS, PAGE_SIZE_OPTIONS,
+  LEVEL_ORDER, LEVEL_LABELS,
 } from './config.js'
 // 预览必须与实际渲染用同一个颜色解析：theme-error 哨兵 → var(--dsw-alias-state-error-primary,…)。
 // 自己另写一套（比如把哨兵当 hex 塞进 color-mix）会让预览与正文对不上。
@@ -1924,6 +1925,17 @@ export function appearanceTab(ctx) {
           label: ux.appearance.markKnown === true ? '淡色显示' : '不着色',
         }),
         '默认不着色 —— 已经掌握的词不该继续刺眼。'),
+
+      field('m6', '生词判定词表',
+        h(Select, {
+          value: ux.appearance.markLevel || '',
+          options: [
+            { value: '', label: '关闭（只标生词本里的词）' },
+            ...LEVEL_ORDER.map((level) => ({ value: level, label: LEVEL_LABELS[level] ?? level })),
+          ],
+          onChange: (value) => patchAppearance('markLevel', value),
+        }),
+        '选一档考试词表后，正文里「超出这一档」的词也会标出来：这一档及以下的词表词，加上最常用的前 3000 词，都算认识，其余算生词。比如选「四级」，没背过的六级/考研/托福词会标红。选「关闭」就只标你自己收藏的词。'),
 
       field('m5', '预览', markPreview, '改上面任何一项，这句会立刻跟着变；真实对话里的着色也是即时生效的。'),
     ])

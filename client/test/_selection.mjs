@@ -1,4 +1,4 @@
-import { classifySelection, hanRatio, isTranslatable } from '../src/selection.js'
+import { classifySelection, hanRatio, isTranslatable, sentenceAt } from '../src/selection.js'
 
 let pass=0, fail=0
 const t=(name, got, want) => {
@@ -42,5 +42,18 @@ console.log('\n— isTranslatable —')
 t('纯英文 true', isTranslatable('Hello world'), true)
 t('混排 false', isTranslatable('你好 hello world'), false)
 t('无字母 false', isTranslatable('12345'), false)
+
+console.log('\n— sentenceAt（AI 语境解释的句子上下文）—')
+const textNode = (data) => ({ nodeType: 3, data })
+t('取中间那句', sentenceAt(textNode('The quick brown fox. A second one!'), 4, 9), 'The quick brown fox.')
+t('取最后一句（无句末标点）', sentenceAt(textNode('First. The last part'), 12, 16), 'The last part')
+t('换行也算句界', sentenceAt(textNode('line one\nline two'), 10, 14), 'line two')
+t('非文本节点返回空串', sentenceAt({ nodeType: 1 }, 0, 1), '')
+t('null 节点返回空串', sentenceAt(null, 0, 1), '')
+{
+  const long = 'word '.repeat(200) + 'end.'
+  const got = sentenceAt(textNode(long), 0, 4)
+  t('超长句子被截断到 ≤ 400 字', got.length <= 400, true)
+}
 
 console.log(`\n${pass}/${pass+fail} passed`)

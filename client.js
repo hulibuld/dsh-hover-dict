@@ -113,6 +113,7 @@ window.__ModuleLoader__.load({
  * @property {boolean} markWords          生词着色总开关：false = 完全不变色（设计-v2 §C4）
  * @property {string} markColor           高亮色，hex。唯一的非 token 颜色例外
  * @property {boolean} markKnown          已掌握的词是否淡色显示
+ * @property {string} markLevel           生词判定词表档位：'' 关闭，或 LEVEL_ORDER 一档
  * @property {string} markStyle           'underline' | 'background' | 'text'
  */
 
@@ -146,11 +147,39 @@ window.__ModuleLoader__.load({
 /** 设置面板给的六个预设色块（红/橙/黄/绿/蓝/紫），第一项是固定红。 */
     const MARK_COLOR_PRESETS = ['#e5484d', '#f0a441', '#d4b106', '#2f9e44', '#4d6bfe', '#8b5cf6']
 
+/**
+ * 生词判定词表：按考试大纲分级标生词（模仿 Soak 阅读器的「生词判定词表」）。
+ *
+ * 顺序从易到难。选中某一档时，「该档及以下所有词表里的词」加上「高频前
+ * VOCAB_COMMON_RANK 名」都算认识，剩下的算生词标红 —— 也就是「超出你这一档
+ * 水平的词才标」。档位为空字符串表示关闭分级判定，只标生词本里的词。
+ *
+ * 与 dict.js 的 buildLevelSet 用同一份顺序：那边按这个数组算覆盖范围，
+ * 这里给设置界面和存档校验用。改一处要同步另一处。
+ */
+    const LEVEL_ORDER = ['zk', 'gk', 'cet4', 'cet6', 'ky', 'toefl', 'ielts', 'gre']
+
+/** 档位码 → 中文名。 */
+    const LEVEL_LABELS = {
+      zk: '中考', gk: '高考', cet4: '四级', cet6: '六级',
+      ky: '考研', toefl: '托福', ielts: '雅思', gre: 'GRE',
+    }
+
+/**
+ * 高频词门槛。词频排名（ECDICT 的 frq，越小越高频）≤ 这个数算「认识」。
+ * 与 Soak 的 VOCAB_COMMON_RANK 取同一个值 3000：the / is / about 这类词
+ * 任何档位都不该标红。
+ */
+    const VOCAB_COMMON_RANK = 3000
+
 /** 默认的着色配置。 */
     const DEFAULT_MARK = {
       markWords: true,
       markColor: DEFAULT_MARK_COLOR,
       markKnown: false,
+  // 默认「高考」档：只标超出高中的词（该档及以下词表 + 前 3000 高频算认识）。
+  // '' = 关闭分级判定（只标生词本里的词）。
+      markLevel: 'gk',
       markStyle: 'underline',
     }
 
@@ -375,6 +404,11 @@ window.__ModuleLoader__.load({
         markWords: typeof source.markWords === 'boolean' ? source.markWords : DEFAULT_APPEARANCE.markWords,
         markColor: normalizeMarkColor(source.markColor),
         markKnown: typeof source.markKnown === 'boolean' ? source.markKnown : DEFAULT_APPEARANCE.markKnown,
+    // 只认 '' 或 LEVEL_ORDER 里的档位；旧存档没有这个键 / 值不认识 → 用默认（高考档）
+        markLevel: typeof source.markLevel === 'string'
+          && (source.markLevel === '' || LEVEL_ORDER.includes(source.markLevel))
+          ? source.markLevel
+          : DEFAULT_APPEARANCE.markLevel,
         markStyle: MARK_STYLES.includes(source.markStyle) ? source.markStyle : DEFAULT_APPEARANCE.markStyle,
     // 三档枚举：不在 [10,15,20] 里的一律回落 20（旧存档没有这个键也走这条）
         pageSize: PAGE_SIZE_OPTIONS.includes(source.pageSize) ? source.pageSize : DEFAULT_APPEARANCE.pageSize,
@@ -407,7 +441,7 @@ window.__ModuleLoader__.load({
       return table[tag] ?? tag
     }
 
-      return { DEFAULT_TIMING, THEME_ERROR_COLOR, DEFAULT_MARK_COLOR, MARK_STYLES, MARK_COLOR_PRESETS, DEFAULT_APPEARANCE, PAGE_SIZE_OPTIONS, DEFAULT_UX, STORAGE_KEY, loadUx, saveUx, clampTiming, normalizeMarkColor, clampAppearance, tagLabel }
+      return { DEFAULT_TIMING, THEME_ERROR_COLOR, DEFAULT_MARK_COLOR, MARK_STYLES, MARK_COLOR_PRESETS, LEVEL_ORDER, LEVEL_LABELS, VOCAB_COMMON_RANK, DEFAULT_APPEARANCE, PAGE_SIZE_OPTIONS, DEFAULT_UX, STORAGE_KEY, loadUx, saveUx, clampTiming, normalizeMarkColor, clampAppearance, tagLabel }
     })()
 
     // ═══ word.js ═══
@@ -814,6 +848,9 @@ window.__ModuleLoader__.load({
 /** 选中内容的最长字符数。超过这个长度不再处理（多半是误选整篇）。 */
     const MAX_SELECTION_CHARS = 600
 
+/** 句子上下文最长字符数。给「AI 语境解释」用，太长没必要。 */
+    const MAX_SENTENCE_CHARS = 400
+
 /** 单个词的最长长度。 */
     const MAX_WORD_CHARS = 64
 
@@ -958,13 +995,51 @@ window.__ModuleLoader__.load({
       if (rects.length === 0) return null
 
       const text = raw.replace(/\s+/g, ' ').trim()
+  // 句子上下文：给「AI 语境解释」带上这个词所在的整句（只读，不写正文）。
+      const sentence = sentenceAt(range.startContainer, range.startOffset, range.endOffset)
       return {
         kind: classified.kind,
         text: classified.kind === 'phrase' ? classified.text : text,
         key: classified.kind === 'word' ? classified.key : text,
         rects,
+        sentence,
         collapsed: selection.isCollapsed === true,
       }
+    }
+
+/**
+ * 从文本节点里截出 [start, end) 所在的那一句。
+ *
+ * 只在**同一个文本节点内**找句子边界（句末标点 . ! ? 。！？ 或换行）。
+ * 渲染出来的正文里一句话通常就在一个文本节点里；跨节点时退化为整段节点内容，
+ * 再用 MAX_SENTENCE_CHARS 截断 —— 给语境解释用已经够了，不值得为它拼 Range 树。
+ *
+ * @param {Node|null} node
+ * @param {number} start
+ * @param {number} end
+ * @returns {string}
+ */
+    function sentenceAt(node, start, end) {
+      if (!node || node.nodeType !== 3 || typeof node.data !== 'string') return ''
+      const data = node.data
+      const s = Math.max(0, Math.min(Number.isFinite(start) ? start : 0, data.length))
+      const e = Math.max(s, Math.min(Number.isFinite(end) ? end : s, data.length))
+
+  // 句界：英文/中文句末标点 + 换行。逐字符找，避免全局正则 lastIndex 的坑。
+      const isBoundary = (ch) => ch === '.' || ch === '!' || ch === '?'
+        || ch === '。' || ch === '！' || ch === '？' || ch === '\n'
+
+      let left = s
+      while (left > 0 && !isBoundary(data[left - 1])) left -= 1
+      let right = e
+      while (right < data.length && !isBoundary(data[right])) right += 1
+      if (right < data.length && data[right] !== '\n') right += 1 // 把句末标点也带上
+
+      let sentence = data.slice(left, right).replace(/\s+/g, ' ').trim()
+      if (sentence.length > MAX_SENTENCE_CHARS) {
+        sentence = sentence.slice(0, MAX_SENTENCE_CHARS).trim()
+      }
+      return sentence
     }
 
 /**
@@ -1105,7 +1180,7 @@ window.__ModuleLoader__.load({
       return false
     }
 
-      return { MAX_SELECTION_CHARS, DEFAULT_MAX_HAN_RATIO, hanRatio, isTranslatable, classifySelection, readSelection, rectsOf, caretAtPoint, rangeRects, unionOf, hitsAny }
+      return { MAX_SELECTION_CHARS, MAX_SENTENCE_CHARS, DEFAULT_MAX_HAN_RATIO, hanRatio, isTranslatable, classifySelection, readSelection, sentenceAt, rectsOf, caretAtPoint, rangeRects, unionOf, hitsAny }
     })()
 
     // ═══ net.js ═══
@@ -1492,6 +1567,7 @@ window.__ModuleLoader__.load({
     var __mod_dict = (function () {
       var { fetchAsset } = __mod_net
       var { normalizeKey, stemCandidates } = __mod_word
+      var { LEVEL_ORDER, VOCAB_COMMON_RANK } = __mod_config
       var { toSimplified, needsConversion } = __mod_t2s
 /**
  * dict.js —— 词库的加载、索引与查询。
@@ -1766,7 +1842,82 @@ window.__ModuleLoader__.load({
       }
     }
 
-      return { posLabel, parseForms, buildIndex, loadDictionary, lookup, describeEntry, briefOf }
+/**
+ * 某一档词表「及以下」覆盖到的全部考纲标签。
+ *
+ * 例：`cet6` → { zk, gk, cet4, cet6 } 都算认识。档位不在 LEVEL_ORDER 里返回空集
+ * （调用方据此当成「不分级」）。
+ *
+ * @param {string} level
+ * @returns {Set<string>}
+ */
+    function knownTagsFor(level) {
+      const index = LEVEL_ORDER.indexOf(level)
+      if (index < 0) return new Set()
+      return new Set(LEVEL_ORDER.slice(0, index + 1))
+    }
+
+/**
+ * 按考试词表算「超出这一档的生词」，返回一个和 expandWordSet 同形状的词集：
+ * 键 → false（false 表示「未掌握，用正常色标」）。
+ *
+ * 判定口径（与 Soak 阅读器一致，正文标注与侧栏清单共用同一套）：
+ *   - 词条自带的考纲标签命中「目标档及以下」任意一个 → 认识；
+ *   - 否则，词频排名（ECDICT 的 frq，越小越高频）> 0 且 ≤ VOCAB_COMMON_RANK → 认识；
+ *   - 其余 → 生词。
+ *
+ * 变位也一起收（run → ran/running/runs），否则正文里出现 `running` 就漏标。
+ * 与 buildIndex 一样：变位不覆盖「本身也是词头」的词，让词头自己按标签判定。
+ *
+ * @param {Dictionary} dict
+ * @param {string} level          目标档位（LEVEL_ORDER 之一）
+ * @param {{ commonRank?: number }} [options]
+ * @returns {Map<string, boolean>}
+ */
+    function buildLevelSet(dict, level, options) {
+      const out = new Map()
+      const entries = dict?.entries
+      if (!entries || typeof entries !== 'object') return out
+      const known = knownTagsFor(level)
+      if (known.size === 0) return out
+      const common = Number.isFinite(options?.commonRank) ? options.commonRank : VOCAB_COMMON_RANK
+
+      for (const head of Object.keys(entries)) {
+        const entry = entries[head]
+        if (!Array.isArray(entry)) continue
+
+        const tags = typeof entry[1] === 'string' ? entry[1].split(/\s+/) : []
+        let isKnown = false
+        for (const tag of tags) {
+          if (known.has(tag)) { isKnown = true; break }
+        }
+        if (!isKnown) {
+          const frq = typeof entry[2] === 'number' ? entry[2] : 0
+          if (frq > 0 && frq <= common) isKnown = true
+        }
+        if (isKnown) continue
+
+    // 这个词超出目标档 → 生词。词头本身先收下。
+        out.set(head, false)
+
+    // 再把它的变位也收进来（词头优先：本身是词头的变位不重复收）。
+        for (let i = 5; i < entry.length; i += 1) {
+          const slot = entry[i]
+          if (typeof slot !== 'string') continue
+          for (const part of slot.split('/')) {
+            const colon = part.indexOf(':')
+            if (colon <= 0) continue
+            const form = normalizeKey(part.slice(colon + 1)).replace(/^[^a-z]+|[^a-z'-]+$/g, '')
+            if (form && !Object.prototype.hasOwnProperty.call(entries, form)) {
+              out.set(form, false)
+            }
+          }
+        }
+      }
+      return out
+    }
+
+      return { posLabel, parseForms, buildIndex, loadDictionary, lookup, describeEntry, briefOf, knownTagsFor, buildLevelSet }
     })()
 
     // ═══ family.js ═══
@@ -4038,6 +4189,27 @@ window.__ModuleLoader__.load({
       return out
     }
 
+/**
+ * 把两个词集并起来：以 `base` 为准，`extra` 里 base 没有的键才补进去。
+ *
+ * 用途：生词本词集 + 「按考试词表算出的超纲词集」。已经在生词本里的词保持它
+ * 原来的「是否已掌握」标记（`true` 的已掌握词不会被超纲词集改回 `false`，
+ * 否则用户明明掌握的熟词又会被标成生词）。
+ *
+ * @param {Map<string, boolean>} base
+ * @param {Map<string, boolean> | null | undefined} extra
+ * @returns {Map<string, boolean>}
+ */
+    function mergeWordSet(base, extra) {
+      const out = base instanceof Map ? new Map(base) : new Map()
+      if (extra instanceof Map) {
+        for (const [key, value] of extra) {
+          if (!out.has(key)) out.set(key, value)
+        }
+      }
+      return out
+    }
+
 /* ── C1.2 文本节点词匹配 ───────────────────────────────────────────── */
 
 /**
@@ -4943,7 +5115,7 @@ window.__ModuleLoader__.load({
       return parts.join('\n')
     }
 
-      return { HIGHLIGHT_WORDS, HIGHLIGHT_KNOWN, MARK_MAX, VIEWPORT_PAD_PX, SCROLL_THROTTLE_MS, MUTATION_DEBOUNCE_MS, THINK_SELECTOR, WORD_PATTERN, unionRectsOf, expandWordSet, matchWordsInText, cullToViewport, normalizeViewport, viewportOf, capMarks, blockerOf, collectTextNodes, resolveRoots, textOfNode, scanTextNodes, measureHits, buildMarks, createRecalcScheduler, bindRecalcEvents, colorMix, styleOfMark, MarkerLayer, markCss, supportsHighlight, markColorToCss, buildHighlightRanges, applyHighlights, clearHighlights, highlightCss }
+      return { HIGHLIGHT_WORDS, HIGHLIGHT_KNOWN, MARK_MAX, VIEWPORT_PAD_PX, SCROLL_THROTTLE_MS, MUTATION_DEBOUNCE_MS, THINK_SELECTOR, WORD_PATTERN, unionRectsOf, expandWordSet, mergeWordSet, matchWordsInText, cullToViewport, normalizeViewport, viewportOf, capMarks, blockerOf, collectTextNodes, resolveRoots, textOfNode, scanTextNodes, measureHits, buildMarks, createRecalcScheduler, bindRecalcEvents, colorMix, styleOfMark, MarkerLayer, markCss, supportsHighlight, markColorToCss, buildHighlightRanges, applyHighlights, clearHighlights, highlightCss }
     })()
 
     // ═══ anchor.js ═══
@@ -6845,7 +7017,7 @@ window.__ModuleLoader__.load({
 
     // ═══ settings.js ═══
     var __mod_settings = (function () {
-      var { loadUx, saveUx, DEFAULT_APPEARANCE, DEFAULT_MARK_COLOR, MARK_COLOR_PRESETS, PAGE_SIZE_OPTIONS } = __mod_config
+      var { loadUx, saveUx, DEFAULT_APPEARANCE, DEFAULT_MARK_COLOR, MARK_COLOR_PRESETS, PAGE_SIZE_OPTIONS, LEVEL_ORDER, LEVEL_LABELS } = __mod_config
       var { markColorToCss } = __mod_marker
       var { makePrimitives } = __mod_ui
       var { parseImportDetailed, summarizeImport, glossText, IMPORT_FORMATS } = __mod_importer
@@ -8765,6 +8937,17 @@ window.__ModuleLoader__.load({
             }),
             '默认不着色 —— 已经掌握的词不该继续刺眼。'),
 
+          field('m6', '生词判定词表',
+            h(Select, {
+              value: ux.appearance.markLevel || '',
+              options: [
+                { value: '', label: '关闭（只标生词本里的词）' },
+                ...LEVEL_ORDER.map((level) => ({ value: level, label: LEVEL_LABELS[level] ?? level })),
+              ],
+              onChange: (value) => patchAppearance('markLevel', value),
+            }),
+            '选一档考试词表后，正文里「超出这一档」的词也会标出来：这一档及以下的词表词，加上最常用的前 3000 词，都算认识，其余算生词。比如选「四级」，没背过的六级/考研/托福词会标红。选「关闭」就只标你自己收藏的词。'),
+
           field('m5', '预览', markPreview, '改上面任何一项，这句会立刻跟着变；真实对话里的着色也是即时生效的。'),
         ])
 
@@ -10023,6 +10206,15 @@ window.__ModuleLoader__.load({
           forms: entry.forms.map(([form]) => form),
         }))
       }
+  // AI 语境解释（模仿 Soak 词卡）：本地词典给通用释义，这里让模型结合当前句子
+  // 讲清「这个词在这句话里到底什么意思」。默认不触发，用户点按钮才花 token。
+      children.push(h(ExplainBlock, {
+        key: 'explain',
+        word: props.word ?? '',
+        sentence: props.contextSentence ?? '',
+        explain: props.explain,
+        onExplain: props.onExplain,
+      }))
       if (entry.tagsLabel.length > 0) {
         children.push(h('div', { key: 'tags', className: 'hd-tags' },
           entry.tagsLabel.map((tag) => h('span', { key: tag, className: 'hd-tag' }, tag))))
@@ -10086,6 +10278,98 @@ window.__ModuleLoader__.load({
           example.zh ? h('div', { className: 'hd-ex-zh' }, example.zh) : null,
         )
       }))
+    }
+
+/**
+ * AI 语境解释区块（模仿 Soak 词卡）。
+ *
+ * 本地词典只能给通用释义，「这个词在这句话里到底什么意思」要结合上下文。
+ * 这里放一个按钮，点了才请求宿主 llm；返回前显示「思考中」，返回后摊成纯文本。
+ * 不自动触发 —— 查词是零网络、零成本的，解释才花 token。
+ *
+ * @param {object} props
+ * @param {string} props.word
+ * @param {string} [props.sentence]   这个词所在的整句
+ * @param {{ status: string, text: string, error: string }} [props.explain]
+ * @param {() => void} [props.onExplain]
+ * @returns {import('react').ReactElement}
+ */
+    function ExplainBlock(props) {
+      const explain = props.explain ?? { status: 'idle', text: '', error: '' }
+      const loading = explain.status === 'loading'
+      const done = explain.status === 'done' && String(explain.text || '').trim() !== ''
+      const failed = explain.status === 'error' && String(explain.error || '').trim() !== ''
+      const stop = (event) => { event.preventDefault(); event.stopPropagation() }
+
+      const rows = []
+      rows.push(h('div', { key: 'head', className: 'hd-section', style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' } }, [
+        h('span', { key: 't' }, 'AI 语境解释'),
+        h('button', {
+          key: 'go',
+          type: 'button',
+          disabled: loading,
+          title: props.sentence ? '让 AI 结合这句话解释这个词' : '让 AI 解释这个词',
+          onMouseDown: stop,
+          onClick: (event) => { stop(event); props.onExplain?.() },
+          style: {
+            padding: '2px 10px',
+            borderRadius: 7,
+            border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.4))',
+            background: 'transparent',
+            color: 'var(--dsw-alias-brand-primary, #4d6bfe)',
+            font: 'inherit',
+            fontSize: '.86em',
+            cursor: loading ? 'default' : 'pointer',
+            opacity: loading ? 0.6 : 1,
+          },
+        }, loading ? '思考中…' : (done || failed ? '重新解释' : '解释语境')),
+      ]))
+
+      if (props.sentence) {
+        rows.push(h('div', {
+          key: 'ctx',
+          style: {
+            marginTop: 4,
+            fontSize: '.86em',
+            lineHeight: 1.7,
+            color: 'var(--dsw-alias-label-secondary, #888)',
+            fontStyle: 'italic',
+          },
+        }, `本句：${props.sentence}`))
+      }
+
+      if (done) {
+        rows.push(h('div', {
+          key: 'out',
+          style: {
+            marginTop: 6,
+            fontSize: '.94em',
+            lineHeight: 1.8,
+            color: 'var(--dsw-alias-label-primary, inherit)',
+            whiteSpace: 'pre-wrap',
+          },
+        }, String(explain.text).trim()))
+      } else if (failed) {
+        rows.push(h('div', {
+          key: 'err',
+          style: { marginTop: 6, fontSize: '.88em', lineHeight: 1.7, color: 'var(--dsw-alias-state-error-primary, #e5484d)' },
+        }, String(explain.error).trim()))
+      } else if (!loading) {
+        rows.push(h('div', {
+          key: 'hint',
+          style: { marginTop: 4, fontSize: '.84em', lineHeight: 1.7, color: 'var(--dsw-alias-label-secondary, #999)' },
+        }, '点「解释语境」让 AI 结合这句话讲清这个词的具体含义，会给一个例句。会消耗一次 token。'))
+      }
+
+      return h('div', {
+        style: {
+          marginTop: 8,
+          padding: '8px 10px',
+          borderRadius: 8,
+          border: '1px dashed var(--dsw-alias-border-l2, rgba(127,127,127,.35))',
+          background: 'var(--dsw-alias-bg-layer-1, rgba(127,127,127,.06))',
+        },
+      }, rows)
     }
 
 /**
@@ -10164,19 +10448,19 @@ window.__ModuleLoader__.load({
       ])
     }
 
-      return { pickUpgradeTarget, splitExample, CardRoot, SenseGroups, Examples, MissNotice }
+      return { pickUpgradeTarget, splitExample, CardRoot, SenseGroups, Examples, ExplainBlock, MissNotice }
     })()
 
     // ═══ app.js ═══
     var __mod_app = (function () {
       var { loadUx, STORAGE_KEY, tagLabel } = __mod_config
-      var { briefOf, buildIndex, describeEntry, loadDictionary, lookup } = __mod_dict
+      var { briefOf, buildIndex, buildLevelSet, describeEntry, loadDictionary, lookup } = __mod_dict
       var { fetchAsset, humanizeError } = __mod_net
       var { computeOverlayRect } = __mod_position
       var { ensureStyle, MarkerLayerHost, PopoverBody, PhraseBody, UI_ATTR } = __mod_overlay
-      var { buildMarks, buildHighlightRanges, applyHighlights, clearHighlights, highlightCss, supportsHighlight, bindRecalcEvents, createRecalcScheduler, expandWordSet, MARK_MAX } = __mod_marker
+      var { buildMarks, buildHighlightRanges, applyHighlights, clearHighlights, highlightCss, supportsHighlight, bindRecalcEvents, createRecalcScheduler, expandWordSet, mergeWordSet, MARK_MAX } = __mod_marker
       var { CardRoot } = __mod_card
-      var { caretAtPoint, DEFAULT_MAX_HAN_RATIO, rangeRects, readSelection, unionOf } = __mod_selection
+      var { caretAtPoint, DEFAULT_MAX_HAN_RATIO, rangeRects, readSelection, sentenceAt, unionOf } = __mod_selection
       var { SELECTORS } = __mod_hit
       var { wordAt, normalizeKey } = __mod_word
       var { createWordbook } = __mod_wordbook
@@ -10342,6 +10626,12 @@ window.__ModuleLoader__.load({
           uxRaw: '',
       /** 着色诊断：单帧耗时、色块数、时间戳（性能预算 <16ms 的观测点） */
           markStats: { lastMs: 0, count: 0, at: 0 },
+      /** 词集是否需要重建（词库/生词本/判定词表变了就置 true，recalc 时重建一次） */
+          markKeysDirty: true,
+      /** 分级词表算出的超纲词集缓存：{ level, map }，换档或换词库时失效 */
+          levelKeysCache: { level: null, map: null },
+      /** AI 语境解释：只读缓存 + 三种状态（idle / loading / done / error） */
+          explain: { status: 'idle', text: '', error: '', word: '', sentence: '' },
         }
 
     /** 卸载时的清理函数栈。着色接线那一段已经要往里 push，所以放在最前面。 */
@@ -10368,11 +10658,17 @@ window.__ModuleLoader__.load({
 
     /** 重读 localStorage 里的界面参数（设置页改完要立刻生效，不等重启）。 */
         const reloadUx = () => {
+          const prevLevel = runtime.ux?.appearance?.markLevel
           const next = loadUx(storage)
           runtime.ux = next
           runtime.uxRaw = rawUx()
       // 改色/开关 → 重刷 ::highlight 规则（这是「即时生效」的落点，不等重启）
           refreshStyle(next.appearance)
+      // 换「生词判定词表」档位 → 词集要重建（超纲词集缓存也作废）
+          if (prevLevel !== next.appearance.markLevel) {
+            runtime.markKeysDirty = true
+            runtime.levelKeysCache = { level: null, map: null }
+          }
           return next
         }
 
@@ -10386,17 +10682,43 @@ window.__ModuleLoader__.load({
         }
 
     /**
-     * 重算词集。生词本或词库或「已掌握也淡色」开关变化时都要重来。
+     * 取某一档词表的「超纲词集」，按档位缓存 —— 建一次 2 万词条要几毫秒，
+     * 不必每次滚动都重算。换档或换词库时缓存失效（见 reloadUx / ensureDictionary）。
+     *
+     * @param {string} level
+     * @returns {Map<string, boolean> | null}
+     */
+        const levelKeysFor = (level) => {
+          if (!level) return null
+          const cache = runtime.levelKeysCache
+          if (cache.level === level && cache.map) return cache.map
+          if (runtime.status !== 'ready' || runtime.dict === null) return null
+          let map = null
+          try {
+            map = buildLevelSet(runtime.dict, level)
+          } catch { map = null }
+          runtime.levelKeysCache = { level, map }
+          return map
+        }
+
+    /**
+     * 重算词集。生词本 / 词库 / 「已掌握也淡色」开关 / 「生词判定词表」变化时都要重来。
+     *
+     * 词集 = 生词本里的词（含变位） ∪ 按所选考试词表算出的超纲词。
+     * 生词本优先：已掌握的词不会被超纲词集改回「生词」（见 mergeWordSet）。
      *
      * @returns {Map<string, boolean>} 键 → 是否已掌握
      */
         const rebuildMarkKeys = () => {
-          const keys = expandWordSet({
+          const base = expandWordSet({
             entries: runtime.wordbook?.list() ?? [],
             dict: runtime.dict,
             markKnown: runtime.ux.appearance.markKnown === true,
           })
+          const levelSet = levelKeysFor(runtime.ux.appearance.markLevel)
+          const keys = levelSet ? mergeWordSet(base, levelSet) : base
           runtime.markKeys = keys
+          runtime.markKeysDirty = false
           return keys
         }
 
@@ -10410,7 +10732,7 @@ window.__ModuleLoader__.load({
             if (raw !== runtime.uxRaw) reloadUx()
           } catch { /* ignore */ }
           const appearance = runtime.ux.appearance
-          const keys = runtime.markKeys instanceof Map && runtime.markKeys.size > 0
+          const keys = (!runtime.markKeysDirty && runtime.markKeys instanceof Map)
             ? runtime.markKeys
             : rebuildMarkKeys()
 
@@ -10598,6 +10920,8 @@ window.__ModuleLoader__.load({
             runtime.dict = await loadDictionary()
             runtime.status = 'ready'
             runtime.errorMessage = ''
+        // 词库换了，超纲词集缓存作废
+            runtime.levelKeysCache = { level: null, map: null }
         // 词库到手才能展开变位 → 词集重算 + 首扫（生词本可能已经 ready 了）
             try {
               rebuildMarkKeys()
@@ -10679,6 +11003,46 @@ window.__ModuleLoader__.load({
           }
         }
 
+    /**
+     * 「AI 语境解释」：把当前词和它所在的句子发给宿主，让模型结合句子解释。
+     *
+     * 模仿 Soak 词卡的「AI 语境解释」：本地词典只给通用释义，语境里的具体含义
+     * 要模型结合句子才讲得清。只在用户点按钮时触发，不自动花 token。
+     */
+        let explainAbort = null
+        const explainWord = async () => {
+          const selection = runtime.selection
+          if (!selection || !selection.text) return
+          const word = selection.text
+          const sentence = typeof selection.sentence === 'string' ? selection.sentence : ''
+          if (explainAbort) { try { explainAbort.abort() } catch { /* ignore */ } }
+          const controller = new AbortController()
+          explainAbort = controller
+          runtime.explain = { status: 'loading', text: '', error: '', word, sentence }
+          notify()
+
+          try {
+            const response = await fetch('/api/dsh-hover-dict/explain', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ word, sentence }),
+              signal: controller.signal,
+            })
+            const payload = await response.json().catch(() => null)
+            if (controller.signal.aborted) return
+            if (!response.ok || payload?.ok !== true) {
+              throw new Error(payload?.error?.message ?? `解释失败（HTTP ${response.status}）`)
+            }
+            runtime.explain = { status: 'done', text: String(payload.text ?? ''), error: '', word, sentence }
+          } catch (error) {
+            if (controller.signal.aborted) return
+            runtime.explain = { status: 'error', text: '', error: humanizeError(error), word, sentence }
+          } finally {
+            if (explainAbort === controller) explainAbort = null
+            notify()
+          }
+        }
+
     /** 一次选择 → 界面。 */
         const applySelection = (selection) => {
           if (!selection) return
@@ -10695,6 +11059,9 @@ window.__ModuleLoader__.load({
           runtime.translating = false
           runtime.notice = ''
           runtime.missKey = ''
+      // 换了词就清掉上一个词的语境解释
+          if (explainAbort) { try { explainAbort.abort() } catch { /* ignore */ } }
+          runtime.explain = { status: 'idle', text: '', error: '', word: '', sentence: '' }
 
           if (selection.kind === 'word') {
             const hit = lookupWord(selection.key)
@@ -10769,6 +11136,8 @@ window.__ModuleLoader__.load({
             text: hit.text,
             key: hit.text.replace(/[\u2018\u2019]/g, "'").toLowerCase(),
             rects,
+        // 这个词所在的整句：给「AI 语境解释」用
+            sentence: sentenceAt(caret.node, hit.start, hit.end),
             collapsed: true,
         // 用户明确点了一个词：miss 时可以弹提示（设计 §E2）
             byPick: true,
@@ -10786,6 +11155,8 @@ window.__ModuleLoader__.load({
           runtime.notice = ''
           runtime.missKey = ''
           runtime.placement = null
+          if (explainAbort) { try { explainAbort.abort() } catch { /* ignore */ } }
+          runtime.explain = { status: 'idle', text: '', error: '', word: '', sentence: '' }
           machine.feed({ kind: 'dismiss' })
           notify()
         }
@@ -11044,6 +11415,7 @@ window.__ModuleLoader__.load({
             translation: runtime.translation,
             translating: runtime.translating,
             translateError: runtime.translateError,
+            explain: runtime.explain,
             placement: runtime.placement,
             notice: runtime.notice,
             missKey: runtime.missKey,
@@ -11088,6 +11460,7 @@ window.__ModuleLoader__.load({
             onRetryTranslate: () => {
               if (runtime.selection?.kind === 'phrase') void translatePhrase(runtime.selection.text)
             },
+            onExplain: () => { void explainWord() },
             onToggleStar: () => {
               if (!runtime.wordbook || !runtime.selection) return
               void runtime.wordbook.toggle(runtime.selection.key)
@@ -11222,6 +11595,13 @@ window.__ModuleLoader__.load({
               const rebuilt = buildIndex(runtime.dict.entries, runtime.dict.meta)
               runtime.dict = rebuilt
             } catch { /* 索引重建失败就保留旧的 */ }
+        // 新词可能带来新的超纲词 → 超纲词集作废、词集重建
+            runtime.levelKeysCache = { level: null, map: null }
+            runtime.markKeysDirty = true
+            try {
+              rebuildMarkKeys()
+              markScheduler.request()
+            } catch { /* ignore */ }
             notify()
           }
         }
@@ -11333,7 +11713,7 @@ window.__ModuleLoader__.load({
 
         if (!snapshot) return null
         const {
-          mode, selection, result, entryRaw, translation, translating, translateError,
+          mode, selection, result, entryRaw, translation, translating, translateError, explain,
           placement, ux, status, errorMessage, inBook, inBookEntry, inBookSet, family, roots,
           marks, notice, missKey,
         } = snapshot
@@ -11389,6 +11769,9 @@ window.__ModuleLoader__.load({
             inBookSet,
             family,
             roots,
+            contextSentence: selection?.sentence ?? '',
+            explain,
+            onExplain: () => actions.onExplain?.(),
             onToggleStar: () => actions.onToggleStar?.(),
             onSelectWord: (word) => actions.onSelectWord?.(word),
           }))
@@ -11524,6 +11907,7 @@ window.__ModuleLoader__.load({
     exports.EASE_MAX = __mod_srs.EASE_MAX
     exports.EASE_MIN = __mod_srs.EASE_MIN
     exports.Examples = __mod_card.Examples
+    exports.ExplainBlock = __mod_card.ExplainBlock
     exports.FS = __mod_ui.FS
     exports.GAP = __mod_ui.GAP
     exports.GRADE_BUTTONS = __mod_review.GRADE_BUTTONS
@@ -11534,10 +11918,13 @@ window.__ModuleLoader__.load({
     exports.INTERVAL_MAX = __mod_srs.INTERVAL_MAX
     exports.ImportTab = __mod_settings.ImportTab
     exports.KNOWN_INTERVAL = __mod_srs.KNOWN_INTERVAL
+    exports.LEVEL_LABELS = __mod_config.LEVEL_LABELS
+    exports.LEVEL_ORDER = __mod_config.LEVEL_ORDER
     exports.MARK_COLOR_PRESETS = __mod_config.MARK_COLOR_PRESETS
     exports.MARK_MAX = __mod_marker.MARK_MAX
     exports.MARK_STYLES = __mod_config.MARK_STYLES
     exports.MAX_SELECTION_CHARS = __mod_selection.MAX_SELECTION_CHARS
+    exports.MAX_SENTENCE_CHARS = __mod_selection.MAX_SENTENCE_CHARS
     exports.MAX_WORD_LEN = __mod_word.MAX_WORD_LEN
     exports.MUTATION_DEBOUNCE_MS = __mod_marker.MUTATION_DEBOUNCE_MS
     exports.MarkerLayer = __mod_marker.MarkerLayer
@@ -11564,6 +11951,7 @@ window.__ModuleLoader__.load({
     exports.UI_ATTR = __mod_overlay.UI_ATTR
     exports.VIEWPORT_PAD = __mod_drag.VIEWPORT_PAD
     exports.VIEWPORT_PAD_PX = __mod_marker.VIEWPORT_PAD_PX
+    exports.VOCAB_COMMON_RANK = __mod_config.VOCAB_COMMON_RANK
     exports.WORD_PATTERN = __mod_marker.WORD_PATTERN
     exports.WORD_STATES = __mod_srs.WORD_STATES
     exports.YoudaoTab = __mod_settings.YoudaoTab
@@ -11581,6 +11969,7 @@ window.__ModuleLoader__.load({
     exports.briefTextFor = __mod_review.briefTextFor
     exports.buildHighlightRanges = __mod_marker.buildHighlightRanges
     exports.buildIndex = __mod_dict.buildIndex
+    exports.buildLevelSet = __mod_dict.buildLevelSet
     exports.buildMarks = __mod_marker.buildMarks
     exports.canSpeak = __mod_review.canSpeak
     exports.capMarks = __mod_marker.capMarks
@@ -11626,6 +12015,7 @@ window.__ModuleLoader__.load({
     exports.isProgrammaticScroll = __mod_hit.isProgrammaticScroll
     exports.isTranslatable = __mod_selection.isTranslatable
     exports.isWordChar = __mod_word.isWordChar
+    exports.knownTagsFor = __mod_dict.knownTagsFor
     exports.loadDictionary = __mod_dict.loadDictionary
     exports.loadUx = __mod_config.loadUx
     exports.lookup = __mod_dict.lookup
@@ -11634,6 +12024,7 @@ window.__ModuleLoader__.load({
     exports.markCss = __mod_marker.markCss
     exports.matchWordsInText = __mod_marker.matchWordsInText
     exports.measureHits = __mod_marker.measureHits
+    exports.mergeWordSet = __mod_marker.mergeWordSet
     exports.needsConversion = __mod_t2s.needsConversion
     exports.nextSrs = __mod_srs.nextSrs
     exports.nodeIdentity = __mod_anchor.nodeIdentity
@@ -11658,6 +12049,7 @@ window.__ModuleLoader__.load({
     exports.sameWord = __mod_anchor.sameWord
     exports.saveUx = __mod_config.saveUx
     exports.scanTextNodes = __mod_marker.scanTextNodes
+    exports.sentenceAt = __mod_selection.sentenceAt
     exports.shouldHandleKey = __mod_review.shouldHandleKey
     exports.speakWord = __mod_review.speakWord
     exports.splitExample = __mod_card.splitExample

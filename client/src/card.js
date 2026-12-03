@@ -288,6 +288,15 @@ export function CardRoot(props) {
       forms: entry.forms.map(([form]) => form),
     }))
   }
+  // AI 语境解释（模仿 Soak 词卡）：本地词典给通用释义，这里让模型结合当前句子
+  // 讲清「这个词在这句话里到底什么意思」。默认不触发，用户点按钮才花 token。
+  children.push(h(ExplainBlock, {
+    key: 'explain',
+    word: props.word ?? '',
+    sentence: props.contextSentence ?? '',
+    explain: props.explain,
+    onExplain: props.onExplain,
+  }))
   if (entry.tagsLabel.length > 0) {
     children.push(h('div', { key: 'tags', className: 'hd-tags' },
       entry.tagsLabel.map((tag) => h('span', { key: tag, className: 'hd-tag' }, tag))))
@@ -351,6 +360,98 @@ export function Examples(props) {
       example.zh ? h('div', { className: 'hd-ex-zh' }, example.zh) : null,
     )
   }))
+}
+
+/**
+ * AI 语境解释区块（模仿 Soak 词卡）。
+ *
+ * 本地词典只能给通用释义，「这个词在这句话里到底什么意思」要结合上下文。
+ * 这里放一个按钮，点了才请求宿主 llm；返回前显示「思考中」，返回后摊成纯文本。
+ * 不自动触发 —— 查词是零网络、零成本的，解释才花 token。
+ *
+ * @param {object} props
+ * @param {string} props.word
+ * @param {string} [props.sentence]   这个词所在的整句
+ * @param {{ status: string, text: string, error: string }} [props.explain]
+ * @param {() => void} [props.onExplain]
+ * @returns {import('react').ReactElement}
+ */
+export function ExplainBlock(props) {
+  const explain = props.explain ?? { status: 'idle', text: '', error: '' }
+  const loading = explain.status === 'loading'
+  const done = explain.status === 'done' && String(explain.text || '').trim() !== ''
+  const failed = explain.status === 'error' && String(explain.error || '').trim() !== ''
+  const stop = (event) => { event.preventDefault(); event.stopPropagation() }
+
+  const rows = []
+  rows.push(h('div', { key: 'head', className: 'hd-section', style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' } }, [
+    h('span', { key: 't' }, 'AI 语境解释'),
+    h('button', {
+      key: 'go',
+      type: 'button',
+      disabled: loading,
+      title: props.sentence ? '让 AI 结合这句话解释这个词' : '让 AI 解释这个词',
+      onMouseDown: stop,
+      onClick: (event) => { stop(event); props.onExplain?.() },
+      style: {
+        padding: '2px 10px',
+        borderRadius: 7,
+        border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.4))',
+        background: 'transparent',
+        color: 'var(--dsw-alias-brand-primary, #4d6bfe)',
+        font: 'inherit',
+        fontSize: '.86em',
+        cursor: loading ? 'default' : 'pointer',
+        opacity: loading ? 0.6 : 1,
+      },
+    }, loading ? '思考中…' : (done || failed ? '重新解释' : '解释语境')),
+  ]))
+
+  if (props.sentence) {
+    rows.push(h('div', {
+      key: 'ctx',
+      style: {
+        marginTop: 4,
+        fontSize: '.86em',
+        lineHeight: 1.7,
+        color: 'var(--dsw-alias-label-secondary, #888)',
+        fontStyle: 'italic',
+      },
+    }, `本句：${props.sentence}`))
+  }
+
+  if (done) {
+    rows.push(h('div', {
+      key: 'out',
+      style: {
+        marginTop: 6,
+        fontSize: '.94em',
+        lineHeight: 1.8,
+        color: 'var(--dsw-alias-label-primary, inherit)',
+        whiteSpace: 'pre-wrap',
+      },
+    }, String(explain.text).trim()))
+  } else if (failed) {
+    rows.push(h('div', {
+      key: 'err',
+      style: { marginTop: 6, fontSize: '.88em', lineHeight: 1.7, color: 'var(--dsw-alias-state-error-primary, #e5484d)' },
+    }, String(explain.error).trim()))
+  } else if (!loading) {
+    rows.push(h('div', {
+      key: 'hint',
+      style: { marginTop: 4, fontSize: '.84em', lineHeight: 1.7, color: 'var(--dsw-alias-label-secondary, #999)' },
+    }, '点「解释语境」让 AI 结合这句话讲清这个词的具体含义，会给一个例句。会消耗一次 token。'))
+  }
+
+  return h('div', {
+    style: {
+      marginTop: 8,
+      padding: '8px 10px',
+      borderRadius: 8,
+      border: '1px dashed var(--dsw-alias-border-l2, rgba(127,127,127,.35))',
+      background: 'var(--dsw-alias-bg-layer-1, rgba(127,127,127,.06))',
+    },
+  }, rows)
 }
 
 /**

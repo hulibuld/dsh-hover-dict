@@ -9,17 +9,17 @@
  */
 
 import { loadUx, STORAGE_KEY, tagLabel } from './config.js'
-import { briefOf, buildIndex, describeEntry, loadDictionary, lookup } from './dict.js'
+import { briefOf, buildIndex, buildLevelSet, describeEntry, loadDictionary, lookup } from './dict.js'
 import { fetchAsset, humanizeError } from './net.js'
 import { computeOverlayRect } from './position.js'
 import { ensureStyle, MarkerLayerHost, PopoverBody, PhraseBody, UI_ATTR } from './overlay.js'
 import {
   buildMarks, buildHighlightRanges, applyHighlights, clearHighlights, highlightCss,
   supportsHighlight, bindRecalcEvents, createRecalcScheduler,
-  expandWordSet, MARK_MAX,
+  expandWordSet, mergeWordSet, MARK_MAX,
 } from './marker.js'
 import { CardRoot } from './card.js'
-import { caretAtPoint, DEFAULT_MAX_HAN_RATIO, rangeRects, readSelection, unionOf } from './selection.js'
+import { caretAtPoint, DEFAULT_MAX_HAN_RATIO, rangeRects, readSelection, sentenceAt, unionOf } from './selection.js'
 import { SELECTORS } from './hit.js'
 import { wordAt, normalizeKey } from './word.js'
 import { createWordbook } from './wordbook.js'
@@ -175,6 +175,12 @@ export function apply(ctx) {
       uxRaw: '',
       /** 着色诊断：单帧耗时、色块数、时间戳（性能预算 <16ms 的观测点） */
       markStats: { lastMs: 0, count: 0, at: 0 },
+      /** 词集是否需要重建（词库/生词本/判定词表变了就置 true，recalc 时重建一次） */
+      markKeysDirty: true,
+      /** 分级词表算出的超纲词集缓存：{ level, map }，换档或换词库时失效 */
+      levelKeysCache: { level: null, map: null },
+      /** AI 语境解释：只读缓存 + 三种状态（idle / loading / done / error） */
+      explain: { status: 'idle', text: '', error: '', word: '', sentence: '' },
     }
 
     /** 卸载时的清理函数栈。着色接线那一段已经要往里 push，所以放在最前面。 */
@@ -201,11 +207,17 @@ export function apply(ctx) {
 
     /** 重读 localStorage 里的界面参数（设置页改完要立刻生效，不等重启）。 */
     const reloadUx = () => {
+      const prevLevel = runtime.ux?.appearance?.markLevel
       const next = loadUx(storage)
       runtime.ux = next
       runtime.uxRaw = rawUx()
       // 改色/开关 → 重刷 ::highlight 规则（这是「即时生效」的落点，不等重启）
       refreshStyle(next.appearance)
+      // 换「生词判定词表」档位 → 词集要重建（超纲词集缓存也作废）
+      if (prevLevel !== next.appearance.markLevel) {
+        runtime.markKeysDirty = true
+        runtime.levelKeysCache = { level: null, map: null }
+      }
       return next
     }
 
@@ -219,17 +231,43 @@ export function apply(ctx) {
     }
 
     /**
-     * 重算词集。生词本或词库或「已掌握也淡色」开关变化时都要重来。
+     * 取某一档词表的「超纲词集」，按档位缓存 —— 建一次 2 万词条要几毫秒，
+     * 不必每次滚动都重算。换档或换词库时缓存失效（见 reloadUx / ensureDictionary）。
+     *
+     * @param {string} level
+     * @returns {Map<string, boolean> | null}
+     */
+    const levelKeysFor = (level) => {
+      if (!level) return null
+      const cache = runtime.levelKeysCache
+      if (cache.level === level && cache.map) return cache.map
+      if (runtime.status !== 'ready' || runtime.dict === null) return null
+      let map = null
+      try {
+        map = buildLevelSet(runtime.dict, level)
+      } catch { map = null }
+      runtime.levelKeysCache = { level, map }
+      return map
+    }
+
+    /**
+     * 重算词集。生词本 / 词库 / 「已掌握也淡色」开关 / 「生词判定词表」变化时都要重来。
+     *
+     * 词集 = 生词本里的词（含变位） ∪ 按所选考试词表算出的超纲词。
+     * 生词本优先：已掌握的词不会被超纲词集改回「生词」（见 mergeWordSet）。
      *
      * @returns {Map<string, boolean>} 键 → 是否已掌握
      */
     const rebuildMarkKeys = () => {
-      const keys = expandWordSet({
+      const base = expandWordSet({
         entries: runtime.wordbook?.list() ?? [],
         dict: runtime.dict,
         markKnown: runtime.ux.appearance.markKnown === true,
       })
+      const levelSet = levelKeysFor(runtime.ux.appearance.markLevel)
+      const keys = levelSet ? mergeWordSet(base, levelSet) : base
       runtime.markKeys = keys
+      runtime.markKeysDirty = false
       return keys
     }
 
@@ -243,7 +281,7 @@ export function apply(ctx) {
         if (raw !== runtime.uxRaw) reloadUx()
       } catch { /* ignore */ }
       const appearance = runtime.ux.appearance
-      const keys = runtime.markKeys instanceof Map && runtime.markKeys.size > 0
+      const keys = (!runtime.markKeysDirty && runtime.markKeys instanceof Map)
         ? runtime.markKeys
         : rebuildMarkKeys()
 
@@ -431,6 +469,8 @@ export function apply(ctx) {
         runtime.dict = await loadDictionary()
         runtime.status = 'ready'
         runtime.errorMessage = ''
+        // 词库换了，超纲词集缓存作废
+        runtime.levelKeysCache = { level: null, map: null }
         // 词库到手才能展开变位 → 词集重算 + 首扫（生词本可能已经 ready 了）
         try {
           rebuildMarkKeys()
@@ -512,6 +552,46 @@ export function apply(ctx) {
       }
     }
 
+    /**
+     * 「AI 语境解释」：把当前词和它所在的句子发给宿主，让模型结合句子解释。
+     *
+     * 模仿 Soak 词卡的「AI 语境解释」：本地词典只给通用释义，语境里的具体含义
+     * 要模型结合句子才讲得清。只在用户点按钮时触发，不自动花 token。
+     */
+    let explainAbort = null
+    const explainWord = async () => {
+      const selection = runtime.selection
+      if (!selection || !selection.text) return
+      const word = selection.text
+      const sentence = typeof selection.sentence === 'string' ? selection.sentence : ''
+      if (explainAbort) { try { explainAbort.abort() } catch { /* ignore */ } }
+      const controller = new AbortController()
+      explainAbort = controller
+      runtime.explain = { status: 'loading', text: '', error: '', word, sentence }
+      notify()
+
+      try {
+        const response = await fetch('/api/dsh-hover-dict/explain', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ word, sentence }),
+          signal: controller.signal,
+        })
+        const payload = await response.json().catch(() => null)
+        if (controller.signal.aborted) return
+        if (!response.ok || payload?.ok !== true) {
+          throw new Error(payload?.error?.message ?? `解释失败（HTTP ${response.status}）`)
+        }
+        runtime.explain = { status: 'done', text: String(payload.text ?? ''), error: '', word, sentence }
+      } catch (error) {
+        if (controller.signal.aborted) return
+        runtime.explain = { status: 'error', text: '', error: humanizeError(error), word, sentence }
+      } finally {
+        if (explainAbort === controller) explainAbort = null
+        notify()
+      }
+    }
+
     /** 一次选择 → 界面。 */
     const applySelection = (selection) => {
       if (!selection) return
@@ -528,6 +608,9 @@ export function apply(ctx) {
       runtime.translating = false
       runtime.notice = ''
       runtime.missKey = ''
+      // 换了词就清掉上一个词的语境解释
+      if (explainAbort) { try { explainAbort.abort() } catch { /* ignore */ } }
+      runtime.explain = { status: 'idle', text: '', error: '', word: '', sentence: '' }
 
       if (selection.kind === 'word') {
         const hit = lookupWord(selection.key)
@@ -602,6 +685,8 @@ export function apply(ctx) {
         text: hit.text,
         key: hit.text.replace(/[\u2018\u2019]/g, "'").toLowerCase(),
         rects,
+        // 这个词所在的整句：给「AI 语境解释」用
+        sentence: sentenceAt(caret.node, hit.start, hit.end),
         collapsed: true,
         // 用户明确点了一个词：miss 时可以弹提示（设计 §E2）
         byPick: true,
@@ -619,6 +704,8 @@ export function apply(ctx) {
       runtime.notice = ''
       runtime.missKey = ''
       runtime.placement = null
+      if (explainAbort) { try { explainAbort.abort() } catch { /* ignore */ } }
+      runtime.explain = { status: 'idle', text: '', error: '', word: '', sentence: '' }
       machine.feed({ kind: 'dismiss' })
       notify()
     }
@@ -877,6 +964,7 @@ export function apply(ctx) {
         translation: runtime.translation,
         translating: runtime.translating,
         translateError: runtime.translateError,
+        explain: runtime.explain,
         placement: runtime.placement,
         notice: runtime.notice,
         missKey: runtime.missKey,
@@ -921,6 +1009,7 @@ export function apply(ctx) {
         onRetryTranslate: () => {
           if (runtime.selection?.kind === 'phrase') void translatePhrase(runtime.selection.text)
         },
+        onExplain: () => { void explainWord() },
         onToggleStar: () => {
           if (!runtime.wordbook || !runtime.selection) return
           void runtime.wordbook.toggle(runtime.selection.key)
@@ -1055,6 +1144,13 @@ export function apply(ctx) {
           const rebuilt = buildIndex(runtime.dict.entries, runtime.dict.meta)
           runtime.dict = rebuilt
         } catch { /* 索引重建失败就保留旧的 */ }
+        // 新词可能带来新的超纲词 → 超纲词集作废、词集重建
+        runtime.levelKeysCache = { level: null, map: null }
+        runtime.markKeysDirty = true
+        try {
+          rebuildMarkKeys()
+          markScheduler.request()
+        } catch { /* ignore */ }
         notify()
       }
     }
@@ -1166,7 +1262,7 @@ export function OverlayHost(props) {
 
     if (!snapshot) return null
     const {
-      mode, selection, result, entryRaw, translation, translating, translateError,
+      mode, selection, result, entryRaw, translation, translating, translateError, explain,
       placement, ux, status, errorMessage, inBook, inBookEntry, inBookSet, family, roots,
       marks, notice, missKey,
     } = snapshot
@@ -1222,6 +1318,9 @@ export function OverlayHost(props) {
         inBookSet,
         family,
         roots,
+        contextSentence: selection?.sentence ?? '',
+        explain,
+        onExplain: () => actions.onExplain?.(),
         onToggleStar: () => actions.onToggleStar?.(),
         onSelectWord: (word) => actions.onSelectWord?.(word),
       }))

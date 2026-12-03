@@ -13,6 +13,7 @@
 
 import { fetchAsset } from './net.js'
 import { normalizeKey, stemCandidates } from './word.js'
+import { LEVEL_ORDER, VOCAB_COMMON_RANK } from './config.js'
 // 例句中文在数据里是繁中（Tatoeba 源如此），用户要简体。
 // 在 describeEntry 这一处把 zh 过一遍，卡片/复习卡/导出全部跟着变简体 ——
 // 一处接好，不必在 card.js 与 review.js 里各写一遍（那样迟早会漏一处）。
@@ -272,4 +273,79 @@ export function briefOf(entry) {
     zh: first?.zh.slice(0, 2).join('；') ?? '',
     tags: described.tagsLabel,
   }
+}
+
+/**
+ * 某一档词表「及以下」覆盖到的全部考纲标签。
+ *
+ * 例：`cet6` → { zk, gk, cet4, cet6 } 都算认识。档位不在 LEVEL_ORDER 里返回空集
+ * （调用方据此当成「不分级」）。
+ *
+ * @param {string} level
+ * @returns {Set<string>}
+ */
+export function knownTagsFor(level) {
+  const index = LEVEL_ORDER.indexOf(level)
+  if (index < 0) return new Set()
+  return new Set(LEVEL_ORDER.slice(0, index + 1))
+}
+
+/**
+ * 按考试词表算「超出这一档的生词」，返回一个和 expandWordSet 同形状的词集：
+ * 键 → false（false 表示「未掌握，用正常色标」）。
+ *
+ * 判定口径（与 Soak 阅读器一致，正文标注与侧栏清单共用同一套）：
+ *   - 词条自带的考纲标签命中「目标档及以下」任意一个 → 认识；
+ *   - 否则，词频排名（ECDICT 的 frq，越小越高频）> 0 且 ≤ VOCAB_COMMON_RANK → 认识；
+ *   - 其余 → 生词。
+ *
+ * 变位也一起收（run → ran/running/runs），否则正文里出现 `running` 就漏标。
+ * 与 buildIndex 一样：变位不覆盖「本身也是词头」的词，让词头自己按标签判定。
+ *
+ * @param {Dictionary} dict
+ * @param {string} level          目标档位（LEVEL_ORDER 之一）
+ * @param {{ commonRank?: number }} [options]
+ * @returns {Map<string, boolean>}
+ */
+export function buildLevelSet(dict, level, options) {
+  const out = new Map()
+  const entries = dict?.entries
+  if (!entries || typeof entries !== 'object') return out
+  const known = knownTagsFor(level)
+  if (known.size === 0) return out
+  const common = Number.isFinite(options?.commonRank) ? options.commonRank : VOCAB_COMMON_RANK
+
+  for (const head of Object.keys(entries)) {
+    const entry = entries[head]
+    if (!Array.isArray(entry)) continue
+
+    const tags = typeof entry[1] === 'string' ? entry[1].split(/\s+/) : []
+    let isKnown = false
+    for (const tag of tags) {
+      if (known.has(tag)) { isKnown = true; break }
+    }
+    if (!isKnown) {
+      const frq = typeof entry[2] === 'number' ? entry[2] : 0
+      if (frq > 0 && frq <= common) isKnown = true
+    }
+    if (isKnown) continue
+
+    // 这个词超出目标档 → 生词。词头本身先收下。
+    out.set(head, false)
+
+    // 再把它的变位也收进来（词头优先：本身是词头的变位不重复收）。
+    for (let i = 5; i < entry.length; i += 1) {
+      const slot = entry[i]
+      if (typeof slot !== 'string') continue
+      for (const part of slot.split('/')) {
+        const colon = part.indexOf(':')
+        if (colon <= 0) continue
+        const form = normalizeKey(part.slice(colon + 1)).replace(/^[^a-z]+|[^a-z'-]+$/g, '')
+        if (form && !Object.prototype.hasOwnProperty.call(entries, form)) {
+          out.set(form, false)
+        }
+      }
+    }
+  }
+  return out
 }

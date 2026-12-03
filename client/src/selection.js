@@ -16,6 +16,9 @@ import { normalizeKey } from './word.js'
 /** 选中内容的最长字符数。超过这个长度不再处理（多半是误选整篇）。 */
 export const MAX_SELECTION_CHARS = 600
 
+/** 句子上下文最长字符数。给「AI 语境解释」用，太长没必要。 */
+export const MAX_SENTENCE_CHARS = 400
+
 /** 单个词的最长长度。 */
 const MAX_WORD_CHARS = 64
 
@@ -160,13 +163,51 @@ export function readSelection(doc, options) {
   if (rects.length === 0) return null
 
   const text = raw.replace(/\s+/g, ' ').trim()
+  // 句子上下文：给「AI 语境解释」带上这个词所在的整句（只读，不写正文）。
+  const sentence = sentenceAt(range.startContainer, range.startOffset, range.endOffset)
   return {
     kind: classified.kind,
     text: classified.kind === 'phrase' ? classified.text : text,
     key: classified.kind === 'word' ? classified.key : text,
     rects,
+    sentence,
     collapsed: selection.isCollapsed === true,
   }
+}
+
+/**
+ * 从文本节点里截出 [start, end) 所在的那一句。
+ *
+ * 只在**同一个文本节点内**找句子边界（句末标点 . ! ? 。！？ 或换行）。
+ * 渲染出来的正文里一句话通常就在一个文本节点里；跨节点时退化为整段节点内容，
+ * 再用 MAX_SENTENCE_CHARS 截断 —— 给语境解释用已经够了，不值得为它拼 Range 树。
+ *
+ * @param {Node|null} node
+ * @param {number} start
+ * @param {number} end
+ * @returns {string}
+ */
+export function sentenceAt(node, start, end) {
+  if (!node || node.nodeType !== 3 || typeof node.data !== 'string') return ''
+  const data = node.data
+  const s = Math.max(0, Math.min(Number.isFinite(start) ? start : 0, data.length))
+  const e = Math.max(s, Math.min(Number.isFinite(end) ? end : s, data.length))
+
+  // 句界：英文/中文句末标点 + 换行。逐字符找，避免全局正则 lastIndex 的坑。
+  const isBoundary = (ch) => ch === '.' || ch === '!' || ch === '?'
+    || ch === '。' || ch === '！' || ch === '？' || ch === '\n'
+
+  let left = s
+  while (left > 0 && !isBoundary(data[left - 1])) left -= 1
+  let right = e
+  while (right < data.length && !isBoundary(data[right])) right += 1
+  if (right < data.length && data[right] !== '\n') right += 1 // 把句末标点也带上
+
+  let sentence = data.slice(left, right).replace(/\s+/g, ' ').trim()
+  if (sentence.length > MAX_SENTENCE_CHARS) {
+    sentence = sentence.slice(0, MAX_SENTENCE_CHARS).trim()
+  }
+  return sentence
 }
 
 /**

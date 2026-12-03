@@ -174,6 +174,27 @@ export function expandWordSet(input) {
   return out
 }
 
+/**
+ * 把两个词集并起来：以 `base` 为准，`extra` 里 base 没有的键才补进去。
+ *
+ * 用途：生词本词集 + 「按考试词表算出的超纲词集」。已经在生词本里的词保持它
+ * 原来的「是否已掌握」标记（`true` 的已掌握词不会被超纲词集改回 `false`，
+ * 否则用户明明掌握的熟词又会被标成生词）。
+ *
+ * @param {Map<string, boolean>} base
+ * @param {Map<string, boolean> | null | undefined} extra
+ * @returns {Map<string, boolean>}
+ */
+export function mergeWordSet(base, extra) {
+  const out = base instanceof Map ? new Map(base) : new Map()
+  if (extra instanceof Map) {
+    for (const [key, value] of extra) {
+      if (!out.has(key)) out.set(key, value)
+    }
+  }
+  return out
+}
+
 /* ── C1.2 文本节点词匹配 ───────────────────────────────────────────── */
 
 /**

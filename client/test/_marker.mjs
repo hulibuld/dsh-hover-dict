@@ -9,7 +9,7 @@ import {
   MARK_MAX, VIEWPORT_PAD_PX, SCROLL_THROTTLE_MS, MUTATION_DEBOUNCE_MS,
   WORD_PATTERN, THINK_SELECTOR,
   expandWordSet, matchWordsInText, cullToViewport, normalizeViewport, viewportOf,
-  capMarks, unionRectsOf, scanTextNodes, measureHits, buildMarks,
+  capMarks, unionRectsOf, scanTextNodes, measureHits, buildMarks, mergeWordSet,
   createRecalcScheduler, bindRecalcEvents, blockerOf, collectTextNodes, resolveRoots, textOfNode,
   colorMix, styleOfMark,
   HIGHLIGHT_WORDS, HIGHLIGHT_KNOWN, supportsHighlight, markColorToCss, highlightCss,
@@ -624,6 +624,26 @@ t('无 doc 返回空且不抛', buildHighlightRanges({ keys: hlKeys }).ranges.le
   clearHighlights(scope)
   t('clearHighlights 清掉两个注册', registry.size, 0)
   ok('clearHighlights 对不支持环境不抛', (() => { clearHighlights({}); return true })())
+}
+
+// ── 词集合并（生词本 ∪ 分级超纲词）──────────────────────────────────
+{
+  const base = new Map([['run', false], ['knownword', true]])
+  const extra = new Map([['run', false], ['abash', false], ['knownword', false]])
+  const merged = mergeWordSet(base, extra)
+  t('mergeWordSet 保留 base 已有的键与值', [merged.get('run'), merged.get('knownword')], [false, true])
+  t('mergeWordSet 补进 base 没有的键', merged.get('abash'), false)
+  t('mergeWordSet 不改变原 base', base.size, 2)
+  t('mergeWordSet 处理 null extra', mergeWordSet(base, null).size, 2)
+}
+
+// ── 生词判定词表的存档校验 ─────────────────────────────────────────
+{
+  t('DEFAULT_APPEARANCE.markLevel 默认高考档', DEFAULT_APPEARANCE.markLevel, 'gk')
+  t('clampAppearance 认合法档位', clampAppearance({ markLevel: 'cet6' }).markLevel, 'cet6')
+  t('clampAppearance 把非法档位回落默认', clampAppearance({ markLevel: 'nonsense' }).markLevel, 'gk')
+  t('clampAppearance 把非字符串档位回落默认', clampAppearance({ markLevel: 3 }).markLevel, 'gk')
+  t('clampAppearance 认「关闭」空档位', clampAppearance({ markLevel: '' }).markLevel, '')
 }
 
 console.log(`\n${pass}/${pass + fail} passed`)

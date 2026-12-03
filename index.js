@@ -350,6 +350,7 @@ export function createHandler(options) {
       // 每个尾段允许的方法。不在表里的一律只读（GET/HEAD）。
       const WRITE_ROUTES = {
         translate: ['POST'],
+        explain: ['POST'],
         'youdao/cookie': ['POST', 'DELETE'],
         'youdao/sync': ['POST'],
         'youdao/login/start': ['POST'],
@@ -390,6 +391,11 @@ export function createHandler(options) {
       // 用户没开就没法翻译。而 llm 是宿主必然挂载的核心服务，用它更可靠。
       if (tail === 'translate' && method === 'POST') {
         return handleTranslate(req, res, llm)
+      }
+
+      // 语境解释：同样走宿主 llm，只是提示词不同（用户点「AI 语境解释」才触发）。
+      if (tail === 'explain' && method === 'POST') {
+        return handleExplain(req, res, llm)
       }
 
       // ── 有道同步四路由（设计 v2 §D2）──
@@ -541,34 +547,7 @@ async function handleTranslate(req, res, llm) {
     text,
   ].join('\n')
 
-  let translated = ''
-  const failures = []
-  for (const target of targets) {
-    let acc = ''
-    try {
-      for await (const chunk of llm.stream({
-        provider: target.provider,
-        model: target.model,
-        messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
-        temperature: 0,
-        maxTokens: 1024,
-      })) {
-        if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
-          acc += chunk.text
-        }
-        if (chunk?.type === 'finish' && chunk.reason?.kind === 'error') {
-          throw new Error(chunk.reason.failure?.message ?? '模型返回错误')
-        }
-      }
-      if (acc.trim() !== '') {
-        translated = acc
-        break
-      }
-      failures.push(`${target.provider}/${target.model}：没有输出`)
-    } catch (error) {
-      failures.push(`${target.provider}/${target.model}：${error?.message ?? error}`)
-    }
-  }
+  const { text: translated, failures } = await streamCompletion(llm, prompt, { targets, maxTokens: 1024, temperature: 0 })
 
   if (translated.trim() === '') {
     return sendError(res, 502, 'E_TRANSLATE_FAILED',
@@ -580,6 +559,101 @@ async function handleTranslate(req, res, llm) {
     return sendError(res, 502, 'E_TRANSLATE_EMPTY', '模型没有返回译文', false)
   }
   return sendJson(res, 200, { ok: true, text: clean }, false)
+}
+
+/**
+ * 处理「AI 语境解释」。
+ *
+ * 请求体：{ word: string, sentence?: string }
+ * 让模型结合当前句子解释这个词在这里的意思，再给一个同场景例句。
+ * 只在用户点卡片上的按钮时触发，不自动消耗 token。
+ */
+async function handleExplain(req, res, llm) {
+  const body = await readJsonBody(req)
+  const word = typeof body?.word === 'string' ? body.word.trim() : ''
+  const sentence = typeof body?.sentence === 'string' ? body.sentence.trim() : ''
+  if (word === '') {
+    return sendError(res, 400, 'E_EMPTY_WORD', '没有要解释的单词', false)
+  }
+  if (word.length > 64) {
+    return sendError(res, 400, 'E_WORD_TOO_LONG', '这个词太长了', false)
+  }
+  if (sentence.length > 600) {
+    return sendError(res, 400, 'E_SENTENCE_TOO_LONG', '这句话太长了，请只保留要解释的那一句', false)
+  }
+  if (!llm || typeof llm.stream !== 'function') {
+    return sendError(res, 503, 'E_NO_LLM',
+      '宿主没有提供 llm 服务，语境解释不可用（查词不受影响）', false)
+  }
+
+  const prompt = [
+    `你是英语学习助手。用户在阅读英文时点了单词「${word}」。`,
+    sentence ? `它所在的句子是：${sentence}` : '（没有提供句子，就按这个词最常见的用法解释。）',
+    '请用简体中文解释：',
+    '1) 这个词在这个句子里具体是什么意思；',
+    '2) 为什么是这个意思（结合搭配、词性或句子结构，一两句话）；',
+    '3) 给一个贴近这个场景的简短英文例句，并附中文翻译。',
+    '直接输出纯文本，不要 Markdown 标题，不要重复翻译整句，控制在 160 字以内。',
+  ].join('\n')
+
+  const { text, failures } = await streamCompletion(llm, prompt, { maxTokens: 640, temperature: 0.2 })
+  const clean = text.trim()
+  if (clean === '') {
+    return sendError(res, 502, 'E_EXPLAIN_FAILED',
+      `语境解释失败。试过的通道：${failures.slice(0, 3).join('；')}`, false)
+  }
+  return sendJson(res, 200, { ok: true, text: clean }, false)
+}
+
+/**
+ * 用宿主的 llm 服务跑一次「纯文本补全」，返回拼好的结果。
+ *
+ * 翻译和语境解释共用同一条通道选择逻辑：依次试宿主注册的每个 provider/model，
+ * 谁先出结果用谁（不能写死 deepseek —— 用户的通道由他装的 provider 决定）。
+ * 返回 `{ text, failures }`；`text` 为空表示全失败，`failures` 说明试过哪些通道。
+ *
+ * @param {object} llm
+ * @param {string} prompt
+ * @param {{ maxTokens?: number, temperature?: number }} [options]
+ * @returns {Promise<{ text: string, failures: string[] }>}
+ */
+async function streamCompletion(llm, prompt, options) {
+  const maxTokens = Number.isFinite(options?.maxTokens) ? options.maxTokens : 1024
+  const temperature = Number.isFinite(options?.temperature) ? options.temperature : 0
+  const targets = Array.isArray(options?.targets) ? options.targets : await listTranslateTargets(llm)
+  const failures = []
+  if (targets.length === 0) {
+    return { text: '', failures: ['没有可用模型通道'] }
+  }
+
+  let text = ''
+  for (const target of targets) {
+    let acc = ''
+    try {
+      for await (const chunk of llm.stream({
+        provider: target.provider,
+        model: target.model,
+        messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+        temperature,
+        maxTokens,
+      })) {
+        if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
+          acc += chunk.text
+        }
+        if (chunk?.type === 'finish' && chunk.reason?.kind === 'error') {
+          throw new Error(chunk.reason.failure?.message ?? '模型返回错误')
+        }
+      }
+      if (acc.trim() !== '') {
+        text = acc
+        break
+      }
+      failures.push(`${target.provider}/${target.model}：没有输出`)
+    } catch (error) {
+      failures.push(`${target.provider}/${target.model}：${error?.message ?? error}`)
+    }
+  }
+  return { text, failures }
 }
 
 /**

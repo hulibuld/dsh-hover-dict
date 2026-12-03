@@ -285,6 +285,51 @@ try {
   await noLlmServer.close()
 }
 
+console.log('\n[6.6] AI 语境解释')
+
+const explainServer = await serve({ llm: fakeLlm })
+try {
+  const res = await fetch(`${explainServer.origin}/explain`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ word: 'abate', sentence: 'The storm did not abate for hours.' }),
+  })
+  const body = await res.json()
+  record('POST explain → 200', res.status === 200, `status=${res.status}`)
+  record('解释结果非空', typeof body?.text === 'string' && body.text.length > 0, body?.text?.slice(0, 30))
+
+  const empty = await fetch(`${explainServer.origin}/explain`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ word: '' }),
+  })
+  const emptyBody = await empty.json()
+  record('空单词 → 400', empty.status === 400, `status=${empty.status}`)
+  record('空单词错误码 E_EMPTY_WORD', emptyBody?.error?.code === 'E_EMPTY_WORD', emptyBody?.error?.code)
+
+  const longSentence = await fetch(`${explainServer.origin}/explain`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ word: 'abate', sentence: 'a'.repeat(700) }),
+  })
+  const longBody = await longSentence.json()
+  record('过长句子 → 400', longSentence.status === 400, `status=${longSentence.status}`)
+  record('过长句子错误码 E_SENTENCE_TOO_LONG', longBody?.error?.code === 'E_SENTENCE_TOO_LONG', longBody?.error?.code)
+
+  const wrongMethod = await fetch(`${explainServer.origin}/explain`)
+  record('GET explain → 405（写路由只收 POST）', wrongMethod.status === 405, `status=${wrongMethod.status}`)
+} finally {
+  await explainServer.close()
+}
+
+const noLlmExplain = await serve({})
+try {
+  const res = await fetch(`${noLlmExplain.origin}/explain`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ word: 'hello' }),
+  })
+  const body = await res.json()
+  record('无 llm 时 explain → 503', res.status === 503, `status=${res.status}`)
+  record('无 llm 时 explain 错误码 E_NO_LLM', body?.error?.code === 'E_NO_LLM', body?.error?.code)
+} finally {
+  await noLlmExplain.close()
+}
+
 console.log('\n[6.8] 额外词库包')
 
 // 测试自己造一个包，不依赖仓库里有没有——跑完删掉

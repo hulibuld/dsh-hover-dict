@@ -57,6 +57,7 @@ export const DEFAULT_TIMING = {
  * @property {boolean} markWords          生词着色总开关：false = 完全不变色（设计-v2 §C4）
  * @property {string} markColor           高亮色，hex。唯一的非 token 颜色例外
  * @property {boolean} markKnown          已掌握的词是否淡色显示
+ * @property {string} markLevel           生词判定词表档位：'' 关闭，或 LEVEL_ORDER 一档
  * @property {string} markStyle           'underline' | 'background' | 'text'
  */
 
@@ -90,11 +91,39 @@ export const MARK_STYLES = ['underline', 'background', 'text']
 /** 设置面板给的六个预设色块（红/橙/黄/绿/蓝/紫），第一项是固定红。 */
 export const MARK_COLOR_PRESETS = ['#e5484d', '#f0a441', '#d4b106', '#2f9e44', '#4d6bfe', '#8b5cf6']
 
+/**
+ * 生词判定词表：按考试大纲分级标生词（模仿 Soak 阅读器的「生词判定词表」）。
+ *
+ * 顺序从易到难。选中某一档时，「该档及以下所有词表里的词」加上「高频前
+ * VOCAB_COMMON_RANK 名」都算认识，剩下的算生词标红 —— 也就是「超出你这一档
+ * 水平的词才标」。档位为空字符串表示关闭分级判定，只标生词本里的词。
+ *
+ * 与 dict.js 的 buildLevelSet 用同一份顺序：那边按这个数组算覆盖范围，
+ * 这里给设置界面和存档校验用。改一处要同步另一处。
+ */
+export const LEVEL_ORDER = ['zk', 'gk', 'cet4', 'cet6', 'ky', 'toefl', 'ielts', 'gre']
+
+/** 档位码 → 中文名。 */
+export const LEVEL_LABELS = {
+  zk: '中考', gk: '高考', cet4: '四级', cet6: '六级',
+  ky: '考研', toefl: '托福', ielts: '雅思', gre: 'GRE',
+}
+
+/**
+ * 高频词门槛。词频排名（ECDICT 的 frq，越小越高频）≤ 这个数算「认识」。
+ * 与 Soak 的 VOCAB_COMMON_RANK 取同一个值 3000：the / is / about 这类词
+ * 任何档位都不该标红。
+ */
+export const VOCAB_COMMON_RANK = 3000
+
 /** 默认的着色配置。 */
 const DEFAULT_MARK = {
   markWords: true,
   markColor: DEFAULT_MARK_COLOR,
   markKnown: false,
+  // 默认「高考」档：只标超出高中的词（该档及以下词表 + 前 3000 高频算认识）。
+  // '' = 关闭分级判定（只标生词本里的词）。
+  markLevel: 'gk',
   markStyle: 'underline',
 }
 
@@ -319,6 +348,11 @@ export function clampAppearance(input) {
     markWords: typeof source.markWords === 'boolean' ? source.markWords : DEFAULT_APPEARANCE.markWords,
     markColor: normalizeMarkColor(source.markColor),
     markKnown: typeof source.markKnown === 'boolean' ? source.markKnown : DEFAULT_APPEARANCE.markKnown,
+    // 只认 '' 或 LEVEL_ORDER 里的档位；旧存档没有这个键 / 值不认识 → 用默认（高考档）
+    markLevel: typeof source.markLevel === 'string'
+      && (source.markLevel === '' || LEVEL_ORDER.includes(source.markLevel))
+      ? source.markLevel
+      : DEFAULT_APPEARANCE.markLevel,
     markStyle: MARK_STYLES.includes(source.markStyle) ? source.markStyle : DEFAULT_APPEARANCE.markStyle,
     // 三档枚举：不在 [10,15,20] 里的一律回落 20（旧存档没有这个键也走这条）
     pageSize: PAGE_SIZE_OPTIONS.includes(source.pageSize) ? source.pageSize : DEFAULT_APPEARANCE.pageSize,
