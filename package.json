@@ -1,8 +1,8 @@
 {
   "name": "dsh-hover-dict",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "private": false,
-  "description": "在 DeepSeek Harness 里点选查词与翻译：点击或划选英文单词看释义，划选纯英文句子翻译。按考试词表分级标生词、AI 语境解释、生词本、词根词缀、同根词标注，离线词库。",
+  "description": "在 DeepSeek 里点选查词与翻译：点击或划选英文单词看释义，划选纯英文句子翻译。按考试词表分级标生词、生词本与间隔复习、词根词缀与同根词标注、全文标红，内置阅读台可直接阅读并编辑本地 md/txt，离线 7.5MB 词库。",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -40,7 +40,12 @@
       ]
     },
     "compatibility": {
-      "dsh": ">=0.2.0-rc.1 <0.3.0-0"
+      "dshReleases": {
+        "0.2.0-rc.1+": "compatible",
+        "0.2.1-rc.2+": "compatible",
+        "0.2.2-rc.1+": "compatible",
+        "0.3.0-rc.1+": "compatible"
+      }
     }
   },
   "dependencies": {},
@@ -49,7 +54,7 @@
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0",
-    "dsh": ">=0.2.0-rc.1 <0.3.0-0"
+    "dsh": ">=0.2.0-rc.1 <0.4.0-0"
   },
   "scripts": {
     "build": "node client/build.mjs",

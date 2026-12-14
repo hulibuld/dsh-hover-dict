@@ -89,7 +89,7 @@ function makeReact() {
     useMemo: (fn) => fn(),
     useCallback: (fn) => fn,
   }
-  return { react, resetHooks: () => { hookIndex = 0 } }
+  return { react, resetHooks: () => { hookIndex = 0; hooks.length = 0 } }
 }
 
 // ── 假 document ──
@@ -201,22 +201,29 @@ const ctx = makeCtx(registerCalls, injectCalls)
 threw = false
 try { api.apply(ctx) } catch { threw = true }
 t('apply(ctx) 不抛', threw === false)
-t('只注册两个 slot（覆盖层 + 设置页）', registerCalls.length === 2, `${registerCalls.length} 次`)
+const settingsCall = registerCalls.find((call) => call?.options?.name === 'settings.section')
+t('注册四个 slot（覆盖层 + 阅读台 main/侧栏 + 设置页）', registerCalls.length === 4, `${registerCalls.length} 次`)
 t('覆盖层', registerCalls[0]?.options?.name === 'shell.overlay', registerCalls[0]?.options?.name)
-t('设置页', registerCalls[1]?.options?.name === 'settings.section', registerCalls[1]?.options?.name)
-t('设置页 id 稳定', registerCalls[1]?.options?.id === 'hover-dict', registerCalls[1]?.options?.id)
-t('设置页有导航文字', typeof registerCalls[1]?.options?.label === 'function'
-  && registerCalls[1].options.label() === '英语翻译', String(registerCalls[1]?.options?.label?.()))
+t('阅读台 main 面板', registerCalls.some((call) => call?.options?.name === 'main'
+  && call?.options?.key === 'hover-dict-reader'))
+t('阅读台侧栏图标', registerCalls.some((call) => call?.options?.name === 'sidebar.panellist'
+  && call?.options?.id === 'hover-dict-reader'))
+t('设置页', settingsCall?.options?.name === 'settings.section', settingsCall?.options?.name)
+t('设置页 id 稳定', settingsCall?.options?.id === 'hover-dict', settingsCall?.options?.id)
+t('设置页有导航文字', typeof settingsCall?.options?.label === 'function'
+  && settingsCall.options.label() === '英语翻译', String(settingsCall?.options?.label?.()))
 t('设置页只用 id/order/label 三个字段',
-  Object.keys(registerCalls[1]?.options ?? {}).every((k) => ['name', 'id', 'order', 'label', 'locale', 'inject'].includes(k)),
-  Object.keys(registerCalls[1]?.options ?? {}).join(','))
+  Object.keys(settingsCall?.options ?? {}).every((k) => ['name', 'id', 'order', 'label', 'locale', 'inject'].includes(k)),
+  Object.keys(settingsCall?.options ?? {}).join(','))
 t('注册带 id（宿主必需）', typeof registerCalls[0]?.options?.id === 'string',
   registerCalls[0]?.options?.id)
 t('注册只用了宿主登记的字段',
   Object.keys(registerCalls[0]?.options ?? {}).every((k) => ['name', 'id', 'order', 'label', 'locale', 'inject'].includes(k)),
   Object.keys(registerCalls[0]?.options ?? {}).join(','))
-t('inject 请求了两个 slot', injectCalls.length === 2
+t('inject 请求了四个 slot', injectCalls.length === 4
   && injectCalls.includes('shell.overlay')
+  && injectCalls.includes('main')
+  && injectCalls.includes('sidebar.panellist')
   && injectCalls.includes('settings.section'), JSON.stringify(injectCalls))
 t('注册了清理 effect', ctx.__effects.length >= 1, `${ctx.__effects.length} 个`)
 t('样式节点已插入', doc.__created.length > 0, `${doc.__created.length} 个 style`)
@@ -389,8 +396,8 @@ t('已收藏后文案改成已加入', missSavedJson.includes('已加入生词�
 
 console.log('\n[4] 侧边栏面板')
 
-// 面板组件是注册的第二项（设置页那一项）
-const panelComponent = registerCalls[1]?.component
+// 面板组件是设置页那一项
+const panelComponent = settingsCall?.component
 t('面板是组件函数', typeof panelComponent === 'function')
 
 let panelNode = null
@@ -1244,7 +1251,7 @@ t('外观页解构里不再拉 Segment（唯一用处已被删）',
 t('预览颜色走 marker.js 的 markColorToCss 解析', /import \{ markColorToCss \} from '\.\/marker\.js'/.test(srcSettings9))
 t('预览只用 color，不再拼底色/下划线',
   /style: \{ color: known \? knownColor : color \}/.test(srcSettings9))
-t('预览的已掌握淡色照抄 highlightCss 的 50% 掺透明',
+t('预览的已掌握淡色与 highlightCss 一致（50% 掺透明）',
   /color-mix\(in srgb, \$\{color\} 50%, transparent\)/.test(srcSettings9))
 t('主题色高亮判等用原始存档值而非解析后的 var()',
   /isThemeColor = markColorRaw === DEFAULT_MARK_COLOR/.test(srcSettings9))
@@ -1505,7 +1512,7 @@ const STEPS11 = [
   { id: 'book', label: '生词本', marker: '按词头或释义搜索' },
   { id: 'review', label: '复习', marker: '出题方向' },
   { id: 'import', label: '导入', marker: '解析预览' },
-  { id: 'appearance', label: '外观与交互', marker: '翻译服务' },
+  { id: 'appearance', label: '外观与交互', marker: '翻译接口' },
   { id: 'youdao', label: '有道同步', marker: '正在检查登录状态' },
   { id: 'book', label: '生词本（切回）', marker: '按词头或释义搜索' },
 ]
@@ -1535,7 +1542,7 @@ const hookMax11 = (() => {
   return out
 })()
 t('bookTab 的 10 个 useState 记在自己 fiber 上', hookMax11.bookTab === 10, String(hookMax11.bookTab))
-t('appearanceTab 的 4 个 useState 记在自己 fiber 上', hookMax11.appearanceTab === 4, String(hookMax11.appearanceTab))
+t('appearanceTab 的 useState 记在自己 fiber 上', hookMax11.appearanceTab === 10, String(hookMax11.appearanceTab))
 t('SettingsPanel 自身始终 4 个 useState，不随页签变', hookMax11.SettingsPanel === 4, String(hookMax11.SettingsPanel))
 t('切换一圈后树没有塌（仍含页面头「英语翻译」）',
   json11(iso11.render(SP11, { close: () => {} })).includes('英语翻译'))
@@ -1683,7 +1690,7 @@ const SQ12 = [
   ['book', '生词本', '按词头或释义搜索'],
   ['review', '复习', '出题方向'],
   ['import', '导入', '解析预览'],
-  ['appearance', '外观与交互', '翻译服务'],
+  ['appearance', '外观与交互', '翻译接口'],
   ['youdao', '有道同步', '正在检查登录状态'],
   ['book', '生词本（回切）', '按词头或释义搜索'],
 ]
@@ -3362,6 +3369,30 @@ if (typeof clamp18 === 'function') {
   t('18.6 config.js 的三档是枚举判定（不走 BOUNDS 夹取）',
     /PAGE_SIZE_OPTIONS\.includes\(source\.pageSize\)/.test(cfg18), '')
   t('18.6 DEFAULT_APPEARANCE 有 pageSize', /pageSize:\s*20/.test(cfg18), '')
+}
+
+// ── 18.7 词表可点性与翻页回顶 ──
+//
+// 用户报的两个现象：①操作列的按钮被容器裁掉，看得见半截点不到；
+// ②点「下一页」之后滚条还停在原处，看到的是新一页的中间。
+// 两条都在源码层钉住，改回去就红。
+{
+  const src19 = readFileSync(join(ROOT, 'client/src/settings.js'), 'utf8')
+  const cssTable = src19.match(/\.hds-table \{[^}]*\}/)?.[0] ?? ''
+  t('18.7 词表容器不再用 overflow: hidden（hidden 会把操作列裁掉）',
+    cssTable.length > 0 && !/overflow:\s*hidden/.test(cssTable), cssTable.replace(/\s+/g, ' ').slice(0, 80))
+  t('18.7 词表容器可横向滚动兜底', /overflow:\s*auto/.test(cssTable), '')
+  t('18.7 词表容器有 scroll-margin-top（回顶时不顶到页签底下）',
+    /scroll-margin-top:\s*\d+px/.test(cssTable), '')
+  t('18.7 行有下限宽度（窄窗口靠横滑，不把列压碎）',
+    /\.hds-thead, \.hds-trow \{[^}]*min-width:\s*\d+px/.test(src19), '')
+  t('18.7 操作列的下拉独占一行（一行塞不下 下拉+备注+移出）',
+    /\.hds-cell-ops select \{[^}]*flex:\s*1 1 100%/.test(src19), '')
+  t('18.7 表格挂上了 tableRef', /className: 'hds-table', ref: tableRef/.test(src19), '')
+  t('18.7 翻页按钮走 goPage', /onClick: \(\) => goPage\(/.test(src19), '')
+  const goPage = src19.match(/const goPage = \(next\)[\s\S]*?\n  \}/)?.[0] ?? ''
+  t('18.7 goPage 滚回词表顶部', /scrollIntoView\(\{ block: 'start' \}\)/.test(goPage), '')
+  t('18.7 goPage 收起上一页展开的详情行', /setExpanded\(null\)/.test(goPage), '')
 }
 
 console.log(`\n================ ${pass}/${pass + fail} 通过 ================`)

@@ -52,6 +52,8 @@ const MODULES = [
   'srs.js',
   'wordbook.js',
   'importer.js',
+  'reader.js',
+  'reader-panel.js',
   'review.js',
   'marker.js',
   'anchor.js',
@@ -276,7 +278,7 @@ function build() {
   lines.push('')
   lines.push('    // ── 纯函数透出给测试（不影响宿主） ──')
   for (const symbol of testExports) {
-    const owner = allExports.get(symbol).replace(/\.js$/, '')
+    const owner = allExports.get(symbol).replace(/\.js$/, '').replace(/[^\w]/g, '_')
     lines.push(`    exports.${symbol} = __mod_${owner}.${symbol}`)
   }
   lines.push('')

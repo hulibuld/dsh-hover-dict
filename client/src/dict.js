@@ -294,7 +294,7 @@ export function knownTagsFor(level) {
  * 按考试词表算「超出这一档的生词」，返回一个和 expandWordSet 同形状的词集：
  * 键 → false（false 表示「未掌握，用正常色标」）。
  *
- * 判定口径（与 Soak 阅读器一致，正文标注与侧栏清单共用同一套）：
+ * 判定口径（正文标注与侧栏清单共用同一套口径）：
  *   - 词条自带的考纲标签命中「目标档及以下」任意一个 → 认识；
  *   - 否则，词频排名（ECDICT 的 frq，越小越高频）> 0 且 ≤ VOCAB_COMMON_RANK → 认识；
  *   - 其余 → 生词。

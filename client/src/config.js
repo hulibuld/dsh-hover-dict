@@ -92,7 +92,7 @@ export const MARK_STYLES = ['underline', 'background', 'text']
 export const MARK_COLOR_PRESETS = ['#e5484d', '#f0a441', '#d4b106', '#2f9e44', '#4d6bfe', '#8b5cf6']
 
 /**
- * 生词判定词表：按考试大纲分级标生词（模仿 Soak 阅读器的「生词判定词表」）。
+ * 生词判定词表：按考试大纲分级标生词（按考试大纲分级的「生词判定词表」）。
  *
  * 顺序从易到难。选中某一档时，「该档及以下所有词表里的词」加上「高频前
  * VOCAB_COMMON_RANK 名」都算认识，剩下的算生词标红 —— 也就是「超出你这一档
@@ -111,7 +111,7 @@ export const LEVEL_LABELS = {
 
 /**
  * 高频词门槛。词频排名（ECDICT 的 frq，越小越高频）≤ 这个数算「认识」。
- * 与 Soak 的 VOCAB_COMMON_RANK 取同一个值 3000：the / is / about 这类词
+ * 与正文标注共用同一个值 3000：the / is / about 这类词
  * 任何档位都不该标红。
  */
 export const VOCAB_COMMON_RANK = 3000

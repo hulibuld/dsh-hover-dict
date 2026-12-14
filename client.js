@@ -13,6 +13,8 @@
  *   client/src/srs.js
  *   client/src/wordbook.js
  *   client/src/importer.js
+ *   client/src/reader.js
+ *   client/src/reader-panel.js
  *   client/src/review.js
  *   client/src/marker.js
  *   client/src/anchor.js
@@ -148,7 +150,7 @@ window.__ModuleLoader__.load({
     const MARK_COLOR_PRESETS = ['#e5484d', '#f0a441', '#d4b106', '#2f9e44', '#4d6bfe', '#8b5cf6']
 
 /**
- * 生词判定词表：按考试大纲分级标生词（模仿 Soak 阅读器的「生词判定词表」）。
+ * 生词判定词表：按考试大纲分级标生词（按考试大纲分级的「生词判定词表」）。
  *
  * 顺序从易到难。选中某一档时，「该档及以下所有词表里的词」加上「高频前
  * VOCAB_COMMON_RANK 名」都算认识，剩下的算生词标红 —— 也就是「超出你这一档
@@ -167,7 +169,7 @@ window.__ModuleLoader__.load({
 
 /**
  * 高频词门槛。词频排名（ECDICT 的 frq，越小越高频）≤ 这个数算「认识」。
- * 与 Soak 的 VOCAB_COMMON_RANK 取同一个值 3000：the / is / about 这类词
+ * 与正文标注共用同一个值 3000：the / is / about 这类词
  * 任何档位都不该标红。
  */
     const VOCAB_COMMON_RANK = 3000
@@ -651,8 +653,10 @@ window.__ModuleLoader__.load({
  * @type {Readonly<Record<string, string>>}
  */
     const SELECTORS = Object.freeze({
-  /** 允许查词的最外层容器 */
+  /** 允许查词的最外层容器（对话正文） */
       allowedRoot: '[data-chat-flow-kind="assistant-step"]',
+  /** 阅读台正文根节点：同样允许查词与标红 */
+      readerRoot: '[data-hover-dict-reader]',
   /** 消息区（用于确认确实在对话里） */
       chatRegion: '[data-conversation-region="chat"]',
   /** 滚动容器（挂滚动监听用） */
@@ -735,7 +739,9 @@ window.__ModuleLoader__.load({
   // instanceof 会假阴性。有 closest 就按元素用。
       if (typeof el.closest !== 'function') return { ok: false, reason: 'no-target' }
 
-      if (el.closest(SELECTORS.allowedRoot) === null) return { ok: false, reason: 'outside' }
+      if (el.closest(SELECTORS.allowedRoot) === null && el.closest(SELECTORS.readerRoot) === null) {
+        return { ok: false, reason: 'outside' }
+      }
 
       for (const blocker of HIT_BLOCKERS) {
         let hit = false
@@ -1861,7 +1867,7 @@ window.__ModuleLoader__.load({
  * 按考试词表算「超出这一档的生词」，返回一个和 expandWordSet 同形状的词集：
  * 键 → false（false 表示「未掌握，用正常色标」）。
  *
- * 判定口径（与 Soak 阅读器一致，正文标注与侧栏清单共用同一套）：
+ * 判定口径（正文标注与侧栏清单共用同一套口径）：
  *   - 词条自带的考纲标签命中「目标档及以下」任意一个 → 认识；
  *   - 否则，词频排名（ECDICT 的 frq，越小越高频）> 0 且 ≤ VOCAB_COMMON_RANK → 认识；
  *   - 其余 → 生词。
@@ -3519,6 +3525,1048 @@ window.__ModuleLoader__.load({
       return { IMPORT_FORMATS, detectImportFormat, parseImportDetailed, glossText, summarizeImport }
     })()
 
+    // ═══ reader.js ═══
+    var __mod_reader = (function () {
+/**
+ * reader.js —— 「阅读台」的纯函数层：解码、解析、渲染成 React 元素。
+ *
+ * 只支持 .md 与 .txt 两种文章。这里的每个函数都是**纯函数**：
+ *   - 不碰 DOM（不 document、不 window）；
+ *   - 不读文件、不联网（字节由调用方用 FileReader/arrayBuffer 读好后传进来）；
+ *   - 不 import react（`h` 由调用方在运行期传进来，见 renderArticle）。
+ * 解析一律不抛：空输入返回空结果，未知语法按普通段落处理。
+ *
+ * ## 为什么文本要「原样」保留
+ *
+ * 阅读台的取词/标红是靠「DOM 里的文本节点 + Range.getRects」定位的，
+ * 所以渲染出来的每个文本块必须是**一个文本节点**（不拆 span，见下方红线）。
+ * 为了让取词能对上原文，每个 block 同时留两份文本：
+ *   - `raw`  —— 该块去掉块级标记（#、>、-、围栏行）后的**逐字原文**，行内 ** 与 ` 都原样保留，绝不丢字；
+ *   - `text` —— 把行内标记拍平后的**纯文本**（给渲染直接用，读起来干净）。
+ * 两者都保存，任何下游要原文还是要纯文本都能拿到，符合「所有文本原样保存、不丢字」。
+ *
+ * ## 渲染红线（与插件一致）
+ *
+ *   - 不用 dangerouslySetInnerHTML（会 XSS）；
+ *   - 不给文本包 span（会把一个词切成多个文本节点，取词/标红就断了）；
+ *     文本直接作为元素的 child（单个字符串），块结构用 p/h/li 这些语义元素承载。
+ */
+
+/** 阅读台认的文章后缀（小写）。 */
+    const ARTICLE_EXTENSIONS = ['.md', '.txt']
+
+/* ── 小工具 ───────────────────────────────────────────────────────────── */
+
+/** 反引号字符，避免在源码里写裸模板字符串。 */
+    const BACKTICK = '\u0060'
+
+/** 空行：只含空白（含 tab）的行。 */
+    function isBlank(line) {
+      return line == null || /^[ \t]*$/.test(line)
+    }
+
+/** 规范化输入：转字符串、统一换行、去掉开头 BOM 字符。 */
+    function normalizeSource(text) {
+      let s = typeof text === 'string' ? text : (text == null ? '' : String(text))
+      s = s.replace(/\r\n?/g, '\n')
+      if (s.charCodeAt(0) === 0xfeff) s = s.slice(1)
+      return s
+    }
+
+/** 判断是不是水平分隔线：3 个及以上同一种连字符、星号或下划线（中间可有空白）。 */
+    function isHr(line) {
+      const t = String(line).trim()
+      if (t.length < 3) return false
+      return /^([-*_])(?:[ \t]*\1){2,}$/.test(t)
+    }
+
+/** 围栏代码块的开头。返回 { ch, len, lang } 或 null。只认反引号。 */
+    function matchFenceOpen(line) {
+      const re = new RegExp('^[ \\t]{0,3}(' + BACKTICK + '{3,})[ \\t]*(\\S*)[ \\t]*$')
+      const m = re.exec(line)
+      if (!m) return null
+      return { ch: BACKTICK, len: m[1].length, lang: m[2] || '' }
+    }
+
+/** 围栏代码块的结束行：同种标记且长度不小于开头。 */
+    function matchFenceClose(line, ch, len) {
+      const re = new RegExp('^[ \\t]{0,3}(' + BACKTICK + '{3,})[ \\t]*$')
+      const m = re.exec(line)
+      if (!m) return null
+      return m[1].length >= len
+    }
+
+/** 判断一行是不是列表项，返回 { ordered, content } 或 null。 */
+    function listLineType(line) {
+      const u = /^[ \t]*([-*+])[ \t]+(.*)$/.exec(line)
+      if (u) return { ordered: false, content: u[2] }
+      const o = /^[ \t]*(\d{1,9})[.)][ \t]+(.*)$/.exec(line)
+      if (o) return { ordered: true, content: o[2] }
+      return null
+    }
+
+/** 判断一行是否会开启一个新的块（用于终止段落收集）。 */
+    function startsBlock(line) {
+      if (isBlank(line)) return true
+      if (matchFenceOpen(line)) return true
+      if (/^(#{1,3})[ \t]+/.test(line)) return true
+      if (isHr(line)) return true
+      if (/^[ \t]*>/.test(line)) return true
+      if (listLineType(line)) return true
+      return false
+    }
+
+/* ── 行内解析 ─────────────────────────────────────────────────────────── */
+
+/** 拉丁字母或数字：行内强调碰到它们算「贴着词」，不当作可删的标记。 */
+    function isWordish(ch) {
+      return ch !== '' && /[A-Za-z0-9]/.test(ch)
+    }
+
+/**
+ * 解析一行/一段里的行内语法（反引号代码、**粗体**、*斜体*、_斜体_）。
+ *
+ * 不生成任何 HTML，只返回三段式纯文本描述：
+ *   - text  ：把成对标记去掉后的纯文本；
+ *   - spans ：[{ type:'text'|'strong'|'em'|'code', text }]，按顺序拼起来恰好等于 text。
+ *
+ * 核心原则是**宁可少认，也不误删**：标记没有成对、或贴着拉丁字母/数字
+ * （`a*b*c`、`2*3*4`、`snake_case`）时，一律当普通字符原样留下，绝不吞字。
+ *
+ * @param {string} raw
+ * @returns {{ text: string, spans: Array<{type: string, text: string}> }}
+ */
+    function parseInline(raw) {
+      const s = typeof raw === 'string' ? raw : (raw == null ? '' : String(raw))
+      const spans = []
+      let buf = ''
+
+      const flush = () => {
+        if (buf !== '') {
+          spans.push({ type: 'text', text: buf })
+          buf = ''
+        }
+      }
+
+      let i = 0
+      while (i < s.length) {
+        const ch = s[i]
+
+    // 1) 反引号代码：成对才认，认了就把内容原样放进 code span
+        if (ch === BACKTICK) {
+          let n = 0
+          while (s[i + n] === BACKTICK) n += 1
+          const marker = new Array(n + 1).join(BACKTICK)
+          const close = s.indexOf(marker, i + n)
+          if (close !== -1) {
+            flush()
+            spans.push({ type: 'code', text: s.slice(i + n, close) })
+            i = close + n
+            continue
+          }
+          buf += s.slice(i, i + n)
+          i += n
+          continue
+        }
+
+    // 2) 粗体 ** / __ （双标记）
+        if ((ch === '*' || ch === '_') && s[i + 1] === ch) {
+          const prev = i > 0 ? s[i - 1] : ''
+          let close = -1
+          let j = i + 2
+          while (j < s.length) {
+            if (s[j] === ch && s[j + 1] === ch) {
+              const next = j + 2 < s.length ? s[j + 2] : ''
+              if (!isWordish(prev) && !isWordish(next)) { close = j; break }
+            }
+            j += 1
+          }
+          const inner = close !== -1 ? s.slice(i + 2, close) : ''
+          if (close !== -1 && close > i + 2 && inner.trim() !== '') {
+            flush()
+            spans.push({ type: 'strong', text: inner })
+            i = close + 2
+            continue
+          }
+          buf += ch
+          i += 1
+          continue
+        }
+
+    // 3) 斜体 * / _ （单标记）
+        if (ch === '*' || ch === '_') {
+          const prev = i > 0 ? s[i - 1] : ''
+          let close = -1
+          let j = i + 1
+          while (j < s.length) {
+            if (s[j] === ch && s[j - 1] !== ' ' && s[j + 1] !== ch) {
+              const next = j + 1 < s.length ? s[j + 1] : ''
+              if (!isWordish(prev) && !isWordish(next)) { close = j; break }
+            }
+            j += 1
+          }
+          const inner = close !== -1 ? s.slice(i + 1, close) : ''
+          if (close !== -1 && close > i + 1 && inner.trim() !== '') {
+            flush()
+            spans.push({ type: 'em', text: inner })
+            i = close + 1
+            continue
+          }
+          buf += ch
+          i += 1
+          continue
+        }
+
+        buf += ch
+        i += 1
+      }
+
+      flush()
+      const text = spans.map((sp) => sp.text).join('')
+      return { text, spans }
+    }
+
+/* ── 块构造 ───────────────────────────────────────────────────────────── */
+
+/** 构造一个带行内解析结果的文本块（paragraph / quote / list item）。 */
+    function makeTextBlock(type, raw) {
+      const inline = parseInline(raw)
+      return { type, text: inline.text, raw, spans: inline.spans }
+    }
+
+/** 构造标题块。 */
+    function makeHeading(level, raw) {
+      const inline = parseInline(raw)
+      return { type: 'heading', level, text: inline.text, raw, spans: inline.spans }
+    }
+
+/* ── 公开：后缀判断 ───────────────────────────────────────────────────── */
+
+/**
+ * 判断文件名是不是阅读台认的文章（大小写不敏感，仅 .md / .txt）。
+ *
+ * @param {string} name
+ * @returns {boolean}
+ */
+    function isArticleFile(name) {
+      if (typeof name !== 'string') return false
+      const lower = name.toLowerCase()
+      for (let k = 0; k < ARTICLE_EXTENSIONS.length; k += 1) {
+        const ext = ARTICLE_EXTENSIONS[k]
+        if (lower.length > ext.length && lower.endsWith(ext)) return true
+      }
+      return false
+    }
+
+/** 返回命中的文章后缀（小写），没有则返回空串。 */
+    function articleExt(name) {
+      if (typeof name !== 'string') return ''
+      const lower = name.toLowerCase()
+      for (let k = 0; k < ARTICLE_EXTENSIONS.length; k += 1) {
+        const ext = ARTICLE_EXTENSIONS[k]
+        if (lower.length > ext.length && lower.endsWith(ext)) return ext
+      }
+      return ''
+    }
+
+/* ── 公开：字节解码 ───────────────────────────────────────────────────── */
+
+/** 把 ArrayBuffer / TypedArray / number[] 统一成 Uint8Array。 */
+    function toBytes(input) {
+      if (input == null) return new Uint8Array(0)
+      if (input instanceof Uint8Array) return input
+      if (input instanceof ArrayBuffer) return new Uint8Array(input)
+      if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView && ArrayBuffer.isView(input)) {
+        return new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+      }
+      if (Array.isArray(input)) return new Uint8Array(input)
+      if (input && input.buffer instanceof ArrayBuffer) return new Uint8Array(input.buffer)
+      return new Uint8Array(0)
+    }
+
+/** 用指定编码解码；fatal 时严格模式，失败再退非严格，保证不抛。 */
+    function decodeWith(label, bytes, fatal) {
+      if (typeof TextDecoder === 'undefined') return ''
+      try {
+        return new TextDecoder(label, fatal ? { fatal: true } : undefined).decode(bytes)
+      } catch (e) {
+        try {
+          return new TextDecoder(label).decode(bytes)
+        } catch (e2) {
+          return ''
+        }
+      }
+    }
+
+/**
+ * 把文章字节解码成文本。
+ *
+ * 顺序：BOM 嗅探（UTF-8 / UTF-16LE / UTF-16BE）→ 严格 UTF-8 →
+ * 失败回落 GBK。BOM 会被去掉，不混进正文。空输入返回空文本，不抛。
+ *
+ * @param {ArrayBuffer|Uint8Array|number[]} arrayBuffer
+ * @returns {{ text: string, encoding: string }}
+ */
+    function decodeArticleBytes(arrayBuffer) {
+      const bytes = toBytes(arrayBuffer)
+      if (!bytes || bytes.length === 0) return { text: '', encoding: 'utf-8' }
+
+  // BOM 嗅探（先做，优先于严格 UTF-8）
+      if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+        return { text: decodeWith('utf-8', bytes.subarray(3), true), encoding: 'utf-8' }
+      }
+      if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+        return { text: decodeWith('utf-16le', bytes.subarray(2), true), encoding: 'utf-16le' }
+      }
+      if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+        return { text: decodeWith('utf-16be', bytes.subarray(2), true), encoding: 'utf-16be' }
+      }
+
+  // 严格 UTF-8：能过就是 UTF-8
+      try {
+        const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+        return { text, encoding: 'utf-8' }
+      } catch (e) {
+    // 不是合法 UTF-8，落到 GBK
+      }
+
+  // 回落 GBK（中文旧文档常见）
+      try {
+        const text = new TextDecoder('gbk').decode(bytes)
+        return { text, encoding: 'gbk' }
+      } catch (e) {
+    // 有些运行环境没带 GBK，最后用非严格 UTF-8 兜底，保证不抛
+      }
+
+      return { text: decodeWith('utf-8', bytes, false), encoding: 'utf-8' }
+    }
+
+/* ── 公开：Markdown 解析 ──────────────────────────────────────────────── */
+
+/**
+ * 解析 Markdown 文本为 blocks 数组。
+ *
+ * 支持的块：ATX 标题（#/##/###）、段落、无序/有序列表、引用、分隔线、
+ * 围栏代码块。空行分段；不是任何已知块语法的行，一律当普通段落。
+ *
+ * @param {string} text
+ * @returns {Array<object>}
+ */
+    function parseMarkdown(text) {
+      const src = normalizeSource(text)
+      const lines = src.split('\n')
+      const blocks = []
+      const n = lines.length
+      let i = 0
+
+      while (i < n) {
+        const line = lines[i]
+
+    // 空行：跳过分段
+        if (isBlank(line)) { i += 1; continue }
+
+    // 围栏代码块
+        const fence = matchFenceOpen(line)
+        if (fence) {
+          const body = []
+          i += 1
+          while (i < n) {
+            if (matchFenceClose(lines[i], fence.ch, fence.len)) { i += 1; break }
+            body.push(lines[i])
+            i += 1
+          }
+          blocks.push({ type: 'code', lang: fence.lang || '', text: body.join('\n') })
+          continue
+        }
+
+    // 标题（1~3 级）
+        const hm = /^(#{1,3})[ \t]+(.*)$/.exec(line)
+        if (hm) {
+          blocks.push(makeHeading(hm[1].length, hm[2]))
+          i += 1
+          continue
+        }
+
+    // 分隔线
+        if (isHr(line)) {
+          blocks.push({ type: 'hr' })
+          i += 1
+          continue
+        }
+
+    // 引用（连续 > 行合成一块）
+        if (/^[ \t]*>/.test(line)) {
+          const parts = []
+          while (i < n && /^[ \t]*>/.test(lines[i])) {
+            parts.push(lines[i].replace(/^[ \t]*> ?/, ''))
+            i += 1
+          }
+          blocks.push(makeTextBlock('quote', parts.join('\n')))
+          continue
+        }
+
+    // 列表（连续同类型行合成一个 list）
+        const lt = listLineType(line)
+        if (lt) {
+          const ordered = lt.ordered
+          const items = []
+          while (i < n) {
+            const t = listLineType(lines[i])
+            if (!t || t.ordered !== ordered) break
+            items.push(makeTextBlock('list-item', t.content))
+            i += 1
+          }
+          blocks.push({ type: 'list', ordered, items })
+          continue
+        }
+
+    // 普通段落：收集到下一个空行或下一个块的起点
+        const paraLines = []
+        while (i < n && !startsBlock(lines[i])) {
+          paraLines.push(lines[i])
+          i += 1
+        }
+        if (paraLines.length === 0) {
+      // 兜底：理论上走不到，避免死循环
+          paraLines.push(lines[i])
+          i += 1
+        }
+        blocks.push(makeTextBlock('paragraph', paraLines.join('\n')))
+      }
+
+      return blocks
+    }
+
+/* ── 公开：纯文本解析 ─────────────────────────────────────────────────── */
+
+/**
+ * 解析纯文本：按空行分段，段内的连续单换行原样保留在段落里。
+ *
+ * @param {string} text
+ * @returns {Array<{type: 'paragraph', text: string, raw: string, spans: Array}>}
+ */
+    function parsePlainText(text) {
+      const src = normalizeSource(text)
+      const lines = src.split('\n')
+      const blocks = []
+      let buf = []
+
+      const flush = () => {
+        if (buf.length === 0) return
+        const content = buf.join('\n')
+        blocks.push({ type: 'paragraph', text: content, raw: content, spans: [{ type: 'text', text: content }] })
+        buf = []
+      }
+
+      for (let k = 0; k < lines.length; k += 1) {
+        if (isBlank(lines[k])) flush()
+        else buf.push(lines[k])
+      }
+      flush()
+
+      return blocks
+    }
+
+/* ── 公开：按后缀解析 ─────────────────────────────────────────────────── */
+
+/**
+ * 按文件后缀选解析器：.md → parseMarkdown，.txt → parsePlainText。
+ * 认不出的后缀按纯文本处理（最不容易误伤原文）。
+ *
+ * @param {string} text
+ * @param {string} name
+ * @returns {Array<object>}
+ */
+    function parseArticle(text, name) {
+      const ext = articleExt(name)
+      if (ext === '.md') return parseMarkdown(text)
+      return parsePlainText(text)
+    }
+
+/* ── 公开：渲染 ───────────────────────────────────────────────────────── */
+
+/** 取一个节点用于渲染的纯文本（兼容对象节点与裸字符串）。 */
+    function textOf(node) {
+      if (typeof node === 'string') return node
+      if (!node || typeof node !== 'object') return ''
+      if (typeof node.text === 'string') return node.text
+      return ''
+    }
+
+/**
+ * 把 blocks 渲染成 React 元素。
+ *
+ * 返回一个**数组**，其中只有一个元素：类名 `hdr-article` 的容器 div，
+ * 容器内按顺序放着各块元素（hdr-h1/h2/h3、hdr-p、hdr-list、hdr-quote、
+ * hdr-code、hdr-hr）。代码块渲染成 <pre><code>。
+ *
+ * 红线：不用 dangerouslySetInnerHTML；文本直接作为元素 child（不包 span），
+ * 让取词/标红在单个文本节点上工作。
+ *
+ * @param {Array<object>} blocks
+ * @param {Function} h React.createElement
+ * @returns {Array}
+ */
+    function renderArticle(blocks, h) {
+      if (typeof h !== 'function') return []
+      const list = Array.isArray(blocks) ? blocks : []
+      const children = []
+
+      for (let k = 0; k < list.length; k += 1) {
+        const b = list[k]
+        if (!b || typeof b !== 'object') continue
+        const key = 'b' + k
+        let el = null
+
+        if (b.type === 'heading') {
+          const level = Math.min(3, Math.max(1, b.level || 1))
+          el = h('h' + level, { className: 'hdr-h' + level, key, id: 'hdr-h-' + k }, textOf(b))
+        } else if (b.type === 'paragraph') {
+          el = h('p', { className: 'hdr-p', key }, textOf(b))
+        } else if (b.type === 'list') {
+          const items = Array.isArray(b.items) ? b.items : []
+          const lis = []
+          for (let j = 0; j < items.length; j += 1) {
+            lis.push(h('li', { key: 'i' + j }, textOf(items[j])))
+          }
+          el = h(b.ordered ? 'ol' : 'ul', { className: 'hdr-list', key }, lis)
+        } else if (b.type === 'quote') {
+          el = h('blockquote', { className: 'hdr-quote', key }, textOf(b))
+        } else if (b.type === 'hr') {
+          el = h('hr', { className: 'hdr-hr', key })
+        } else if (b.type === 'code') {
+          const codeProps = { key: 'c' }
+          if (b.lang) codeProps.className = 'language-' + b.lang
+          const codeText = typeof b.text === 'string' ? b.text : ''
+          el = h('pre', { className: 'hdr-code', key }, h('code', codeProps, codeText))
+        } else {
+      // 未知块按段落兜底
+          el = h('p', { className: 'hdr-p', key }, textOf(b))
+        }
+
+        if (el) children.push(el)
+      }
+
+      return [h('div', { className: 'hdr-article', key: 'hdr-article' }, children)]
+    }
+
+/* ── 公开：标题 ───────────────────────────────────────────────────────── */
+
+/** 从文件名推标题：去掉目录与文章后缀。 */
+    function titleFromName(name) {
+      if (typeof name !== 'string' || name === '') return ''
+      let base = name.replace(/\\/g, '/')
+      const slash = base.lastIndexOf('/')
+      if (slash !== -1) base = base.slice(slash + 1)
+      const ext = articleExt(base)
+      if (ext) base = base.slice(0, base.length - ext.length)
+      return base
+    }
+
+/**
+ * 取文章标题：有 heading 就用第一个 heading 的文本，否则退回文件名
+ * （去目录、去 .md/.txt 后缀）。
+ *
+ * @param {string} name
+ * @param {Array<object>} blocks
+ * @returns {string}
+ */
+    function articleTitle(name, blocks) {
+      const list = Array.isArray(blocks) ? blocks : []
+      for (let k = 0; k < list.length; k += 1) {
+        const b = list[k]
+        if (b && b.type === 'heading') {
+          const t = typeof b.text === 'string' ? b.text.trim() : ''
+          if (t !== '') return t
+        }
+      }
+      return titleFromName(name)
+    }
+
+      return { ARTICLE_EXTENSIONS, isArticleFile, decodeArticleBytes, parseMarkdown, parsePlainText, parseArticle, renderArticle, articleTitle }
+    })()
+
+    // ═══ reader-panel.js ═══
+    var __mod_reader_panel = (function () {
+      var { API_PREFIX } = __mod_net
+      var { decodeArticleBytes, isArticleFile, parseArticle, renderArticle, articleTitle } = __mod_reader
+/**
+ * reader-panel.js —— 阅读台整页面板。
+ *
+ * 左栏：文件夹、搜索、文件列表（名称 / 大小 / 修改时间）。
+ * 右栏：工具条（标题、字数、预计时长、字号、栏宽、大纲）+ 正文 + 进度条。
+ * 文章不复制、不落库，宿主按原始路径读取；也支持把 .md/.txt 直接拖进来。
+ *
+ * 根节点带 `data-hover-dict-reader`，取词与标红的放行根靠它识别。
+ */
+
+
+    const FONT_KEY = 'dsh-hover-dict:readerFont'
+    const WIDE_KEY = 'dsh-hover-dict:readerWide'
+
+    const READER_CSS = `
+    .hdr-root{display:flex;height:100%;min-height:0;background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary,inherit);font-family:var(--dsh-content-font-family,system-ui,-apple-system,"Segoe UI",sans-serif)}
+    .hdr-side{flex:0 0 264px;min-width:0;border-right:.5px solid var(--dsw-alias-border-l2,rgba(127,127,127,.2));background:var(--dsw-alias-bg-layer-1,rgba(127,127,127,.03));display:flex;flex-direction:column;min-height:0}
+    .hdr-side-head{padding:14px 14px 10px;display:flex;flex-direction:column;gap:9px}
+    .hdr-brand{display:flex;align-items:baseline;justify-content:space-between}
+    .hdr-title{font-size:15px;font-weight:680;letter-spacing:.2px}
+    .hdr-sub{font-size:10.5px;color:var(--dsw-alias-label-secondary,#777)}
+    .hdr-dir{font-size:11px;color:var(--dsw-alias-label-secondary,#777);word-break:break-all;line-height:1.45}
+    .hdr-input{width:100%;box-sizing:border-box;padding:6px 9px;border-radius:8px;border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.3));background:var(--dsw-alias-bg-base,transparent);color:inherit;font:inherit;font-size:12px;outline:none}
+    .hdr-input:focus{border-color:var(--dsw-alias-brand-primary,#4d6bfe)}
+    .hdr-row{display:flex;gap:6px;align-items:center}
+    .hdr-btn{padding:5px 10px;border-radius:8px;border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.3));background:transparent;color:var(--dsw-alias-brand-primary,#4d6bfe);font:inherit;font-size:12px;cursor:pointer;white-space:nowrap}
+    .hdr-btn:hover{background:var(--dsw-alias-bg-layer-2,rgba(127,127,127,.08))}
+    .hdr-btn:disabled{opacity:.5;cursor:default}
+    .hdr-btn.ghost{color:var(--dsw-alias-label-secondary,#666)}
+    .hdr-files{flex:1;min-height:0;overflow:auto;padding:4px 8px 14px}
+    .hdr-file{display:flex;flex-direction:column;gap:2px;width:100%;text-align:left;padding:7px 9px;border:0;border-radius:8px;background:transparent;color:inherit;font:inherit;cursor:pointer}
+    .hdr-file:hover{background:var(--dsw-alias-bg-layer-2,rgba(127,127,127,.09))}
+    .hdr-file.on{background:var(--dsw-alias-bg-layer-2,rgba(127,127,127,.14))}
+    .hdr-file-name{font-size:12.5px;line-height:1.4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .hdr-file.on .hdr-file-name{font-weight:650}
+    .hdr-file-meta{font-size:10.5px;color:var(--dsw-alias-label-secondary,#888);font-variant-numeric:tabular-nums}
+    .hdr-main{flex:1;min-width:0;min-height:0;overflow:auto;position:relative;scroll-behavior:smooth}
+    .hdr-toolbar{position:sticky;top:0;z-index:2;display:flex;align-items:center;gap:12px;padding:10px 22px;border-bottom:.5px solid var(--dsw-alias-border-l2,rgba(127,127,127,.16));background:color-mix(in srgb,var(--dsw-alias-bg-base,#fff) 88%,transparent);backdrop-filter:blur(10px)}
+    .hdr-toolbar .grow{flex:1;min-width:0}
+    .hdr-doc-title{font-size:13px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .hdr-doc-meta{font-size:10.5px;color:var(--dsw-alias-label-secondary,#888);margin-top:2px;font-variant-numeric:tabular-nums}
+    .hdr-tools{display:flex;align-items:center;gap:4px}
+    .hdr-progress{position:sticky;top:0;height:2px;background:transparent;z-index:3}
+    .hdr-progress i{display:block;height:2px;width:0;background:var(--dsw-alias-brand-primary,#4d6bfe);opacity:.7}
+    .hdr-body{max-width:76ch;margin:0 auto;padding:30px 34px 96px;font-size:17px;line-height:1.78;overflow-wrap:break-word}
+    .hdr-body.wide{max-width:96ch}
+    .hdr-article{min-width:0}
+    .hdr-h1{font-size:1.55em;line-height:1.35;margin:1.3em 0 .55em;font-weight:700;letter-spacing:-.2px}
+    .hdr-h2{font-size:1.28em;line-height:1.4;margin:1.15em 0 .5em;font-weight:680}
+    .hdr-h3{font-size:1.08em;line-height:1.5;margin:1em 0 .4em;font-weight:650}
+    .hdr-p{margin:0 0 1em;text-wrap:pretty}
+    .hdr-list{margin:0 0 1em;padding-left:1.6em}
+    .hdr-list li{margin:.25em 0}
+    .hdr-quote{margin:0 0 1em;padding:2px 0 2px 14px;border-left:3px solid var(--dsw-alias-border-l2,rgba(127,127,127,.35));color:var(--dsw-alias-label-secondary,#666);font-style:italic}
+    .hdr-code{margin:0 0 1.1em;padding:13px 15px;border-radius:10px;background:var(--dsw-alias-bg-layer-2,rgba(127,127,127,.1));overflow:auto;font-size:.82em;line-height:1.6;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+    .hdr-hr{border:0;border-top:.5px solid var(--dsw-alias-border-l2,rgba(127,127,127,.25));margin:1.6em 0}
+    .hdr-empty{padding:72px 24px;text-align:center;color:var(--dsw-alias-label-secondary,#777);font-size:13px;line-height:1.8}
+    .hdr-empty .kbd{display:inline-block;padding:1px 5px;border-radius:4px;border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.3));font-size:11px}
+    .hdr-drop{position:absolute;inset:12px;display:flex;align-items:center;justify-content:center;border:2px dashed var(--dsw-alias-brand-primary,#4d6bfe);border-radius:12px;background:color-mix(in srgb,var(--dsw-alias-bg-base,#fff) 86%,transparent);font-size:14px;color:var(--dsw-alias-brand-primary,#4d6bfe);pointer-events:none;z-index:5}
+    .hdr-err{padding:9px 13px;margin:10px 22px;border-radius:8px;background:var(--dsw-alias-bg-layer-2,rgba(127,127,127,.1));color:var(--dsw-alias-state-error-primary,#e5484d);font-size:12px}
+    .hdr-toc{position:absolute;right:18px;top:58px;width:228px;max-height:calc(100% - 80px);overflow:auto;z-index:4;padding:10px;border-radius:10px;border:.5px solid var(--dsw-alias-border-l2,rgba(127,127,127,.25));background:var(--dsw-alias-bg-overlay,var(--dsw-alias-bg-base,#fff));box-shadow:0 10px 30px rgba(0,0,0,.12)}
+    .hdr-toc-item{display:block;width:100%;text-align:left;border:0;background:transparent;color:inherit;font:inherit;font-size:11.5px;line-height:1.45;padding:4px 6px;border-radius:6px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .hdr-toc-item:hover{background:var(--dsw-alias-bg-layer-2,rgba(127,127,127,.09))}
+    .hdr-toc-item.lv2{padding-left:16px;color:var(--dsw-alias-label-secondary,#666)}
+    .hdr-toc-item.lv3{padding-left:28px;color:var(--dsw-alias-label-secondary,#777)}
+    .hdr-editor{width:100%;box-sizing:border-box;min-height:64vh;border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.3));border-radius:10px;padding:18px 20px;background:var(--dsw-alias-bg-base,transparent);color:inherit;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:14px;line-height:1.7;resize:vertical;outline:none;white-space:pre-wrap;tab-size:2}
+    .hdr-editor:focus{border-color:var(--dsw-alias-brand-primary,#4d6bfe)}
+    .hdr-dirty{color:var(--dsw-alias-state-warn-primary,#c98a00);font-weight:650}
+    `
+
+    function bytesFromBase64(text) {
+      const binary = atob(String(text ?? ''))
+      const out = new Uint8Array(binary.length)
+      for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i)
+      return out
+    }
+
+    async function readJson(response) {
+      const payload = await response.json().catch(() => null)
+      if (!response.ok || payload?.ok !== true) {
+        throw new Error(payload?.error?.message ?? `请求失败（HTTP ${response.status}）`)
+      }
+      return payload
+    }
+
+    function formatSize(bytes) {
+      const value = Number(bytes)
+      if (!Number.isFinite(value) || value <= 0) return '空文件'
+      if (value < 1024) return `${value} B`
+      if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`
+      return `${(value / 1048576).toFixed(1)} MB`
+    }
+
+    function formatDate(ms) {
+      const value = Number(ms)
+      if (!Number.isFinite(value) || value <= 0) return ''
+      const date = new Date(value)
+      return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+    }
+
+    function wordStats(blocks) {
+      let text = ''
+      for (const block of Array.isArray(blocks) ? blocks : []) {
+        if (typeof block?.text === 'string') text += ' ' + block.text
+        if (Array.isArray(block?.items)) text += ' ' + block.items.map((item) => item?.text ?? '').join(' ')
+      }
+      const words = (text.match(/[A-Za-z][A-Za-z'-]*/g) ?? []).length
+      const chars = text.replace(/\s+/g, '').length
+      return { words, chars, minutes: Math.max(1, Math.round(words / 220)) }
+    }
+
+    function ReaderIcon(props) {
+      const size = Number.isFinite(props?.size) ? props.size : 20
+      return h('svg', {
+        width: size,
+        height: size,
+        viewBox: '0 0 24 24',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1.6,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': 'true',
+        focusable: 'false',
+      }, [
+        h('path', { key: 'a', d: 'M4 5.5A2.5 2.5 0 0 1 6.5 3H19v15H6.5A2.5 2.5 0 0 0 4 20.5z' }),
+        h('path', { key: 'b', d: 'M8 8h7M8 11h5' }),
+      ])
+    }
+
+    function ReaderPanel() {
+      const [dir, setDir] = useState('')
+      const [dirDraft, setDirDraft] = useState('')
+      const [files, setFiles] = useState([])
+      const [current, setCurrent] = useState('')
+      const [blocks, setBlocks] = useState([])
+      const [error, setError] = useState('')
+      const [loading, setLoading] = useState(false)
+      const [dragging, setDragging] = useState(false)
+      const [nonce, setNonce] = useState(0)
+      const [query, setQuery] = useState('')
+      const [fontSize, setFontSize] = useState(() => {
+        try { return Number(window?.localStorage?.getItem(FONT_KEY)) || 17 } catch { return 17 }
+      })
+      const [wide, setWide] = useState(() => {
+        try { return window?.localStorage?.getItem(WIDE_KEY) === '1' } catch { return false }
+      })
+      const [tocOpen, setTocOpen] = useState(false)
+      const [progress, setProgress] = useState(0)
+      const [mode, setMode] = useState('read')
+      const [sourceText, setSourceText] = useState('')
+      const [draft, setDraft] = useState('')
+      const [dirty, setDirty] = useState(false)
+      const [editable, setEditable] = useState(false)
+      const [mtime, setMtime] = useState(0)
+      const [saving, setSaving] = useState(false)
+      const mainRef = useRef(null)
+
+      const refresh = useCallback(async (nextDir) => {
+        setError('')
+        setLoading(true)
+        try {
+          if (typeof nextDir === 'string' && nextDir !== dir) {
+            await readJson(await fetch(API_PREFIX + '/reader/dir', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ dir: nextDir }),
+            }))
+            setDir(nextDir)
+          }
+          const payload = await readJson(await fetch(API_PREFIX + '/reader/list'))
+          setDir(payload.dir ?? '')
+          setDirDraft(payload.dir ?? '')
+          setFiles(Array.isArray(payload.files) ? payload.files : [])
+        } catch (err) {
+          setError(err?.message ?? String(err))
+        } finally {
+          setLoading(false)
+        }
+      }, [dir])
+
+      useEffect(() => { void refresh() }, [])
+
+      useEffect(() => {
+        try { window?.localStorage?.setItem(FONT_KEY, String(fontSize)) } catch { /* ignore */ }
+      }, [fontSize])
+      useEffect(() => {
+        try { window?.localStorage?.setItem(WIDE_KEY, wide ? '1' : '0') } catch { /* ignore */ }
+      }, [wide])
+
+      useEffect(() => {
+        if (!dirty) return undefined
+        const onBeforeUnload = (event) => { event.preventDefault(); event.returnValue = '' }
+        window.addEventListener('beforeunload', onBeforeUnload)
+        return () => window.removeEventListener('beforeunload', onBeforeUnload)
+      }, [dirty])
+
+      const openFile = useCallback(async (name) => {
+        setError('')
+        setLoading(true)
+        try {
+          const payload = await readJson(await fetch(API_PREFIX + '/reader/file?name=' + encodeURIComponent(name)))
+          const decoded = decodeArticleBytes(bytesFromBase64(payload.bytes))
+          setCurrent(payload.name ?? name)
+          setBlocks(parseArticle(decoded.text, payload.name ?? name))
+          setSourceText(decoded.text)
+          setDraft('')
+          setDirty(false)
+          setEditable(true)
+          setMtime(Number(payload.mtime) || 0)
+          setMode('read')
+          setNonce((value) => value + 1)
+          setProgress(0)
+          mainRef.current?.scrollTo?.({ top: 0 })
+        } catch (err) {
+          setError(err?.message ?? String(err))
+        } finally {
+          setLoading(false)
+        }
+      }, [])
+
+      const openDropped = useCallback(async (file) => {
+        if (!file || !isArticleFile(file.name)) {
+          setError('只支持 .md 与 .txt 文件')
+          return
+        }
+        setError('')
+        setLoading(true)
+        try {
+          const buffer = await file.arrayBuffer()
+          const decoded = decodeArticleBytes(buffer)
+          setCurrent(file.name)
+          setBlocks(parseArticle(decoded.text, file.name))
+          setSourceText(decoded.text)
+          setDraft('')
+          setDirty(false)
+          setEditable(false)
+          setMtime(0)
+          setMode('read')
+          setNonce((value) => value + 1)
+          setProgress(0)
+          mainRef.current?.scrollTo?.({ top: 0 })
+        } catch (err) {
+          setError(err?.message ?? String(err))
+        } finally {
+          setLoading(false)
+        }
+      }, [])
+
+      const requestOpen = useCallback((name) => {
+        if (dirty && !window.confirm('当前改动还没保存，确定切换文件吗？')) return
+        void openFile(name)
+      }, [dirty, openFile])
+
+      const enterEdit = useCallback(() => {
+        if (!editable) {
+          setError('这个文件是拖进来的，没有磁盘路径，无法原地保存；请放进左侧文件夹后再打开编辑')
+          return
+        }
+        setDraft(sourceText)
+        setDirty(false)
+        setMode('edit')
+      }, [editable, sourceText])
+
+      const cancelEdit = useCallback(() => {
+        setDraft(sourceText)
+        setDirty(false)
+        setMode('read')
+      }, [sourceText])
+
+      const save = useCallback(async () => {
+        if (!editable) {
+          setError('这个文件没有磁盘路径，无法保存')
+          return
+        }
+        setError('')
+        setSaving(true)
+        try {
+          const payload = await readJson(await fetch(API_PREFIX + '/reader/file', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ name: current, content: draft, mtime }),
+          }))
+          setSourceText(draft)
+          setBlocks(parseArticle(draft, current))
+          setMtime(Number(payload.mtime) || 0)
+          setDirty(false)
+          setMode('read')
+          setNonce((value) => value + 1)
+        } catch (err) {
+          setError(err?.message ?? String(err))
+        } finally {
+          setSaving(false)
+        }
+      }, [editable, current, draft, mtime])
+
+      const filtered = query.trim() === ''
+        ? files
+        : files.filter((file) => file.name.toLowerCase().includes(query.trim().toLowerCase()))
+
+      const headings = []
+      blocks.forEach((block, index) => {
+        if (block?.type === 'heading') headings.push({ index, level: block.level || 1, text: block.text || '' })
+      })
+      const stats = wordStats(blocks)
+
+      const onScroll = () => {
+        const node = mainRef.current
+        if (!node) return
+        const max = Math.max(1, node.scrollHeight - node.clientHeight)
+        setProgress(Math.min(1, Math.max(0, node.scrollTop / max)))
+      }
+
+      const jump = (index) => {
+        const node = mainRef.current?.querySelector?.('#hdr-h-' + index)
+        if (node?.scrollIntoView) node.scrollIntoView({ block: 'start', behavior: 'smooth' })
+        setTocOpen(false)
+      }
+
+      const children = [
+        h('style', { key: 'css' }, READER_CSS),
+        h('aside', { key: 'side', className: 'hdr-side' }, [
+          h('div', { key: 'head', className: 'hdr-side-head' }, [
+            h('div', { key: 'brand', className: 'hdr-brand' }, [
+              h('span', { key: 't', className: 'hdr-title' }, '阅读台'),
+              h('span', { key: 's', className: 'hdr-sub' }, loading ? '读取中…' : `${files.length} 篇`),
+            ]),
+            h('div', { key: 'dir', className: 'hdr-dir' }, dir || '还没指定文件夹'),
+            h('div', { key: 'row', className: 'hdr-row' }, [
+              h('input', {
+                key: 'input',
+                className: 'hdr-input',
+                placeholder: '文件夹绝对路径',
+                value: dirDraft,
+                spellCheck: false,
+                onChange: (event) => setDirDraft(event.target.value),
+              }),
+              h('button', {
+                key: 'save',
+                type: 'button',
+                className: 'hdr-btn',
+                disabled: loading,
+                onClick: () => { void refresh(dirDraft.trim()) },
+              }, '保存'),
+            ]),
+            h('div', { key: 'row2', className: 'hdr-row' }, [
+              h('input', {
+                key: 'q',
+                className: 'hdr-input',
+                placeholder: '搜索文件名',
+                value: query,
+                spellCheck: false,
+                onChange: (event) => setQuery(event.target.value),
+              }),
+              h('button', {
+                key: 'reload',
+                type: 'button',
+                className: 'hdr-btn ghost',
+                disabled: loading,
+                onClick: () => { void refresh() },
+                title: '重新列出文件夹',
+              }, '刷新'),
+            ]),
+          ]),
+          h('div', { key: 'files', className: 'hdr-files' },
+            filtered.length === 0
+              ? h('div', { className: 'hdr-dir', style: { padding: '8px 9px' } },
+                files.length === 0 ? '这个文件夹里没有 .md / .txt' : '没有匹配的文件')
+              : filtered.map((file) => h('button', {
+                key: file.name,
+                type: 'button',
+                className: 'hdr-file' + (file.name === current ? ' on' : ''),
+                title: file.name,
+                onClick: () => { requestOpen(file.name) },
+              }, [
+                h('span', { key: 'n', className: 'hdr-file-name' }, file.name),
+                h('span', { key: 'm', className: 'hdr-file-meta' }, `${formatSize(file.size)} · ${formatDate(file.mtime)}`),
+              ]))),
+        ]),
+        h('div', {
+          key: 'main',
+          className: 'hdr-main',
+          ref: mainRef,
+          onScroll,
+          onDragOver: (event) => { event.preventDefault(); setDragging(true) },
+          onDragLeave: () => setDragging(false),
+          onDrop: (event) => {
+            event.preventDefault()
+            setDragging(false)
+            const file = event.dataTransfer?.files?.[0]
+            if (file) void openDropped(file)
+          },
+        }, [
+          h('div', { key: 'progress', className: 'hdr-progress' }, h('i', { style: { width: `${Math.round(progress * 100)}%` } })),
+          error ? h('div', { key: 'err', className: 'hdr-err' }, error) : null,
+          blocks.length === 0
+            ? h('div', { key: 'empty', className: 'hdr-empty' }, [
+              h('div', { key: 't', style: { fontSize: 15, fontWeight: 650, color: 'var(--dsw-alias-label-primary,inherit)' } }, '把文章放进阅读台'),
+              h('div', { key: 'd', style: { marginTop: 8 } }, '在左侧填一个文件夹，或直接拖 .md / .txt 进来。'),
+              h('div', { key: 'k', style: { marginTop: 8, fontSize: 11.5 } }, '支持 UTF-8 / GBK；直接读写原文件（阅读时不改动，编辑后保存回原文件）。'),
+            ])
+            : [
+              h('div', { key: 'toolbar', className: 'hdr-toolbar' }, [
+                h('div', { key: 'grow', className: 'grow' }, [
+                  h('div', { key: 't', className: 'hdr-doc-title' }, articleTitle(current, blocks)),
+                  h('div', { key: 'm', className: 'hdr-doc-meta' },
+                    mode === 'edit'
+                      ? (dirty ? '编辑中 · 未保存' : '编辑中')
+                      : `${stats.words.toLocaleString()} 词 · 约 ${stats.minutes} 分钟 · ${stats.chars.toLocaleString()} 字符`),
+                ]),
+                h('div', { key: 'tools', className: 'hdr-tools' },
+                  mode === 'edit'
+                    ? [
+                      h('button', { key: 'save', type: 'button', className: 'hdr-btn', title: '保存到原文件（⌘/Ctrl+S）', disabled: saving || !dirty, onClick: () => { void save() } }, saving ? '保存中…' : '保存'),
+                      h('button', { key: 'cancel', type: 'button', className: 'hdr-btn ghost', title: '放弃改动，回到阅读', disabled: saving, onClick: cancelEdit }, '取消'),
+                    ]
+                    : [
+                      h('button', { key: 'edit', type: 'button', className: 'hdr-btn ghost', title: editable ? '编辑这篇' : '拖进来的文件没有保存路径，无法编辑', disabled: !editable, onClick: enterEdit }, '编辑'),
+                      h('button', { key: 'minus', type: 'button', className: 'hdr-btn ghost', title: '缩小字号', onClick: () => setFontSize((v) => Math.max(13, v - 1)) }, 'A−'),
+                      h('button', { key: 'plus', type: 'button', className: 'hdr-btn ghost', title: '放大字号', onClick: () => setFontSize((v) => Math.min(24, v + 1)) }, 'A＋'),
+                      h('button', { key: 'wide', type: 'button', className: 'hdr-btn ghost', title: '切换栏宽', onClick: () => setWide((v) => !v) }, wide ? '窄栏' : '宽栏'),
+                      h('button', {
+                        key: 'toc',
+                        type: 'button',
+                        className: 'hdr-btn ghost',
+                        title: '章内大纲',
+                        disabled: headings.length === 0,
+                        onClick: () => setTocOpen((v) => !v),
+                      }, '大纲'),
+                    ]),
+              ]),
+              mode === 'edit'
+                ? h('div', { key: 'body', className: 'hdr-body wide', style: { maxWidth: '96ch' } }, [
+                  h('textarea', {
+                    key: 'editor',
+                    className: 'hdr-editor',
+                    value: draft,
+                    spellCheck: false,
+                    wrap: 'soft',
+                    onChange: (event) => { setDraft(event.target.value); setDirty(true) },
+                    onKeyDown: (event) => {
+                      if ((event.metaKey || event.ctrlKey) && String(event.key).toLowerCase() === 's') {
+                        event.preventDefault()
+                        void save()
+                      }
+                    },
+                  }),
+                ])
+                : h('article', {
+                  key: 'body',
+                  className: 'hdr-body' + (wide ? ' wide' : ''),
+                  'data-article': current,
+                  'data-nonce': nonce,
+                  style: { fontSize: `${fontSize}px` },
+                }, [
+                  ...renderArticle(blocks, h),
+                ]),
+              (mode === 'read' && tocOpen && headings.length > 0)
+                ? h('nav', { key: 'toc', className: 'hdr-toc' }, headings.map((item) => h('button', {
+                  key: item.index,
+                  type: 'button',
+                  className: 'hdr-toc-item' + (item.level === 2 ? ' lv2' : item.level >= 3 ? ' lv3' : ''),
+                  title: item.text,
+                  onClick: () => jump(item.index),
+                }, item.text || '（空标题）')))
+                : null,
+            ],
+          dragging ? h('div', { key: 'drop', className: 'hdr-drop' }, '松手打开') : null,
+        ]),
+      ]
+
+      return h('div', { className: 'hdr-root', 'data-hover-dict-reader': '' }, children)
+    }
+
+      return { ReaderIcon, ReaderPanel }
+    })()
+
     // ═══ review.js ═══
     var __mod_review = (function () {
       var { briefOf, describeEntry } = __mod_dict
@@ -3526,7 +4574,7 @@ window.__ModuleLoader__.load({
 /**
  * review.js —— 复习卡片（设计-v2 §B3）。
  *
- * 词海口径的刷词卡：从 `wordbook.dueQueue()` 出题，翻面看释义，三键评分。
+ * 复习卡口径的刷词卡：从 `wordbook.dueQueue()` 出题，翻面看释义，三键评分。
  *
  * 分工：
  *   - 纯函数（出题队列、进度、成绩）留在本文件导出的普通函数里，node 可测；
@@ -4426,7 +5474,9 @@ window.__ModuleLoader__.load({
     function resolveRoots(doc, root) {
       if (Array.isArray(root)) return root.filter(Boolean)
       if (root === null || root === undefined) {
-        return collectBySelector(doc, SELECTORS.allowedRoot)
+        const chat = collectBySelector(doc, SELECTORS.allowedRoot)
+        const reader = collectBySelector(doc, SELECTORS.readerRoot)
+        return [...chat, ...reader]
       }
       if (typeof root === 'string') return collectBySelector(doc, root)
       if (typeof root === 'object') return [root]
@@ -5586,6 +6636,37 @@ window.__ModuleLoader__.load({
       z-index: 9999;
       contain: layout style;
     }
+    [${UI_ATTR}] .hd-dict-toggle {
+      position: fixed;
+      pointer-events: auto;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      border-radius: 50%;
+      border: 1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.35));
+      background: radial-gradient(circle at 32% 26%, color-mix(in srgb, var(--dsw-alias-bg-overlay, #fff) 90%, white) 0%, var(--dsw-alias-bg-overlay, #fff) 52%, var(--dsw-alias-bg-layer-2, rgba(127,127,127,.12)) 100%);
+      box-shadow: 0 8px 22px rgba(0,0,0,.16), inset 0 1px 0 rgba(255,255,255,.6);
+      color: var(--dsw-alias-label-secondary, #666);
+      font: inherit;
+      font-size: 13px;
+      font-weight: 650;
+      cursor: pointer;
+      user-select: none;
+      touch-action: none;
+    }
+    [${UI_ATTR}] .hd-dict-toggle.on {
+      color: var(--dsw-alias-state-error-primary, #e5484d);
+    }
+    [${UI_ATTR}] .hd-dict-toggle .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: currentColor;
+      opacity: .9;
+    }
+    [${UI_ATTR}] .hd-dict-toggle .label { font-size: 10px; line-height: 1; opacity: .8 }
     [${UI_ATTR}] .hd-pop {
       position: fixed;
       pointer-events: auto;
@@ -5868,6 +6949,96 @@ window.__ModuleLoader__.load({
     }
 
 /**
+ * 悬浮的「标红开关」：一键关闭/开启生词着色。
+ *
+ * 只切换 markWords；释义、卡片、生词本、复习都不受影响。
+ *
+ * @param {{ on?: boolean, onToggle?: () => void }} props
+ * @returns {import('react').ReactElement}
+ */
+    function MarkTogglePill(props) {
+      const SIZE = 42
+      const MARGIN = 14
+      const STORE = 'dsh-hover-dict:markBall'
+      const readPos = () => {
+        try {
+          const raw = window?.localStorage?.getItem(STORE)
+          const parsed = raw ? JSON.parse(raw) : null
+          if (parsed && Number.isFinite(parsed.x) && Number.isFinite(parsed.y)) return { x: parsed.x, y: parsed.y }
+        } catch { /* ignore */ }
+        return {
+          x: (window?.innerWidth ?? 1200) - SIZE - 18,
+          y: (window?.innerHeight ?? 800) - SIZE - 104,
+        }
+      }
+      const clamp = (x, y) => {
+        const w = window?.innerWidth ?? 1200
+        const h = window?.innerHeight ?? 800
+        return {
+          x: Math.min(Math.max(x, MARGIN), w - SIZE - MARGIN),
+          y: Math.min(Math.max(y, MARGIN), h - SIZE - MARGIN),
+        }
+      }
+      const [pos, setPos] = useState(() => clamp(readPos().x, readPos().y))
+      const [drag, setDrag] = useState(null)
+
+      useEffect(() => {
+        try { window?.localStorage?.setItem(STORE, JSON.stringify(pos)) } catch { /* ignore */ }
+      }, [pos.x, pos.y])
+
+      useEffect(() => {
+        const onResize = () => setPos((current) => clamp(current.x, current.y))
+        window?.addEventListener?.('resize', onResize)
+        return () => window?.removeEventListener?.('resize', onResize)
+      }, [])
+
+      useEffect(() => {
+        if (drag === null) return undefined
+        const move = (event) => {
+          const next = clamp(drag.fromX + event.clientX - drag.atX, drag.fromY + event.clientY - drag.atY)
+          drag.moved = Math.max(drag.moved, Math.hypot(event.clientX - drag.atX, event.clientY - drag.atY))
+          setPos(next)
+        }
+        const up = () => {
+          const moved = drag.moved
+          setDrag(null)
+          if (moved < 6) props?.onToggle?.()
+        }
+        window?.addEventListener?.('pointermove', move)
+        window?.addEventListener?.('pointerup', up)
+        const cancel = () => setDrag(null)
+        window?.addEventListener?.('pointercancel', up)
+        window?.addEventListener?.('blur', cancel)
+        return () => {
+          window?.removeEventListener?.('pointermove', move)
+          window?.removeEventListener?.('pointerup', up)
+          window?.removeEventListener?.('pointercancel', up)
+          window?.removeEventListener?.('blur', cancel)
+        }
+      }, [drag])
+
+      const on = props?.on !== false
+      return h('button', {
+        type: 'button',
+        className: 'hd-dict-toggle' + (on ? ' on' : ''),
+        title: on ? '标红已开：拖动可移位，点一下关闭' : '标红已关：拖动可移位，点一下开启',
+        'aria-pressed': on,
+        style: { left: pos.x + 'px', top: pos.y + 'px', width: SIZE + 'px', height: SIZE + 'px' },
+        onMouseDown: (event) => { event.preventDefault(); event.stopPropagation() },
+        onPointerDown: (event) => {
+          if (event.button !== 0) return
+          event.preventDefault()
+          event.stopPropagation()
+          setDrag({ atX: event.clientX, atY: event.clientY, fromX: pos.x, fromY: pos.y, moved: 0 })
+        },
+        onClick: (event) => { event.preventDefault(); event.stopPropagation() },
+      }, [
+        h('span', { key: 'dot', className: 'dot' }),
+        h('span', { key: 'label', className: 'label' }, on ? '标红' : '关'),
+      ])
+    }
+
+/**
  * 小浮层的内容区：词性 + 中文释义（≤2 条）+ 考纲标签。
  *
  * @param {object} props
@@ -6038,7 +7209,7 @@ window.__ModuleLoader__.load({
       }, children)
     }
 
-      return { UI_ATTR, ensureStyle, MarkerLayerHost, PopoverBody, StatusNote, PhraseBody }
+      return { UI_ATTR, ensureStyle, MarkerLayerHost, MarkTogglePill, PopoverBody, StatusNote, PhraseBody }
     })()
 
     // ═══ drag.js ═══
@@ -7373,14 +8544,20 @@ window.__ModuleLoader__.load({
     .hds-badge-builtin { color: var(--dsw-alias-label-secondary, #5c5c5c); border-color: var(--dsw-alias-border-l2, rgba(0,0,0,.18)); }
 
 /* ── 词表 ─────────────────────────────────────────────────────────────── */
-    .hds-table { display: flex; flex-direction: column; border-radius: 11px; overflow: hidden;
-      border: 1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.10)); }
+/* overflow 必须是 auto，不能是 hidden：六列的最小宽度加起来超过窄窗口时，
+   hidden 会把「操作」列右侧的按钮直接裁掉 —— 看得见半截、点不到。
+   改成可横向滚动 + 给行一个下限宽度，窄窗口最多要横滑，不会丢掉按钮。
+   scroll-margin-top 给固定页签留位置：翻页后 scrollIntoView 到这里不会顶到页签底下。 */
+    .hds-table { display: flex; flex-direction: column; border-radius: 11px; overflow: auto;
+      border: 1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.10));
+      scroll-margin-top: 72px; }
     .hds-thead, .hds-trow {
       display: grid;
-      grid-template-columns: 28px minmax(96px, 1.3fr) 78px 96px 74px minmax(120px, 1fr);
+      grid-template-columns: 28px minmax(92px, 1.25fr) 74px 88px 68px minmax(140px, 1.15fr);
       gap: 10px;
       align-items: center;
       padding: 8px 12px;
+      min-width: 540px;
     }
     .hds-thead {
       background: color-mix(in srgb, var(--dsw-alias-bg-layer-1, #f7f7f8) 92%, transparent);
@@ -7408,7 +8585,11 @@ window.__ModuleLoader__.load({
     }
     .hds-cell-head button:hover { color: var(--dsw-alias-brand-primary, #4d6bfe); border-bottom-color: currentColor; }
     .hds-cell-dim { font-size: 11.5px; color: var(--dsw-alias-label-secondary, #5c5c5c); font-variant-numeric: tabular-nums; }
-    .hds-cell-ops { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+/* 状态下拉独占一行（宽度撑满列），两个按钮排第二行。
+   一行里硬塞「下拉 + 备注 + 移出」需要的宽度远大于列宽，会被裁。 */
+    .hds-cell-ops { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; min-width: 0; }
+    .hds-cell-ops > * { min-width: 0; max-width: 100%; box-sizing: border-box; }
+    .hds-cell-ops select { flex: 1 1 100%; width: 100%; box-sizing: border-box; }
 
     .hds-detail {
       grid-column: 1 / -1;
@@ -7934,6 +9115,8 @@ window.__ModuleLoader__.load({
       const [bookFilter, setBookFilter] = useState('all')
       const [sortMode, setSortMode] = useState('recent')
       const [page, setPage] = useState(0)
+  /** 词表容器：翻页后滚回它的顶部。 */
+      const tableRef = useRef(null)
       const [expanded, setExpanded] = useState(null)
       const [selected, setSelected] = useState([])
       const [removing, setRemoving] = useState(null)
@@ -7958,6 +9141,19 @@ window.__ModuleLoader__.load({
       const rows = sorted.slice(safePage * pageSize, safePage * pageSize + pageSize)
       const pageHeads = rows.map((row) => row.head)
       const allOnPageSelected = pageHeads.length > 0 && pageHeads.every((head) => selected.includes(head))
+
+  /**
+   * 翻页。改页之后把词表滚回顶部：一页 20 行比可视区还高，
+   * 不滚的话翻过去还停在上半页，看到的是新一页的中间。
+   * 表格顶部位置不随翻页变化，所以这里可以直接滚，不必等重渲染。
+   * 顺手收起展开的详情行 —— 它属于上一页的那个词。
+   */
+      const goPage = (next) => {
+        setExpanded(null)
+        setPage(next)
+        const el = tableRef.current
+        if (el && typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'start' })
+      }
 
       const toggleSelect = (head, on) => {
         setSelected((prev) => {
@@ -8096,7 +9292,7 @@ window.__ModuleLoader__.load({
               all.length === 0
                 ? '还没有生词。在对话里点开一个词，点标题旁边的 ☆ 就能收进来。'
                 : '当前筛选下没有词。换个状态或词书试试。')
-            : h('div', { key: 'table', className: 'hds-table' }, [
+            : h('div', { key: 'table', className: 'hds-table', ref: tableRef }, [
               h('div', { key: 'thead', className: 'hds-thead' }, [
                 h('span', { key: 'c' }, h(Checkbox, {
                   checked: allOnPageSelected,
@@ -8198,8 +9394,8 @@ window.__ModuleLoader__.load({
             ]),
             pageCount > 1
               ? h('span', { key: 'btns', style: { display: 'flex', gap: GAP.xs } }, [
-                h(Button, { key: 'prev', label: '上一页', size: 'sm', disabled: safePage <= 0, onClick: () => setPage(Math.max(0, safePage - 1)) }),
-                h(Button, { key: 'next', label: '下一页', size: 'sm', disabled: safePage >= pageCount - 1, onClick: () => setPage(Math.min(pageCount - 1, safePage + 1)) }),
+                h(Button, { key: 'prev', label: '上一页', size: 'sm', disabled: safePage <= 0, onClick: () => goPage(Math.max(0, safePage - 1)) }),
+                h(Button, { key: 'next', label: '下一页', size: 'sm', disabled: safePage >= pageCount - 1, onClick: () => goPage(Math.min(pageCount - 1, safePage + 1)) }),
               ])
               : null,
           ]),
@@ -8283,7 +9479,7 @@ window.__ModuleLoader__.load({
       ])
     }
 
-/** 行内详情：词库释义 / 音标 / 例句；查不到就老实说查不到（CETgo 口径）。 */
+/** 行内详情：词库释义 / 音标 / 例句；查不到就老实说查不到（不假装给释义）。 */
     function EntryDetail(props) {
       const { h, P, entry, dict, noteEditing, noteDraft, setNoteDraft } = props
       const { Input, Note, C, FS } = P
@@ -8799,12 +9995,28 @@ window.__ModuleLoader__.load({
       const field = (key, label, control, hint) => h(Field, { key, label, hint }, control)
 
       const [translator, setTranslator] = useState(() => readTranslator(storage))
+      const [apiInfo, setApiInfo] = useState({ configured: false, protocol: 'openai', baseUrl: '', keyMask: '', models: [] })
+      const [apiKey, setApiKey] = useState('')
+      const [apiModels, setApiModels] = useState([])
+      const [apiBusy, setApiBusy] = useState(false)
+      const [apiMessage, setApiMessage] = useState('')
+      const [manualModel, setManualModel] = useState('')
       const [packs, setPacks] = useState(() => readPacks(storage))
       const [maxHanRatio, setMaxHanRatio] = useState(() => readMaxHanRatioRaw(storage))
       const [dictInfo, setDictInfo] = useState(null)
 
       useEffect(() => {
         let alive = true
+        try {
+          fetch('/api/dsh-hover-dict/translate/api')
+            .then((res) => (res.ok ? res.json() : null))
+            .then((data) => {
+              if (!alive || !data) return
+              setApiInfo(data)
+              setApiModels(Array.isArray(data.models) ? data.models : [])
+            })
+            .catch(() => { /* 拿不到就保持未配置 */ })
+        } catch { /* ignore */ }
         try {
           fetch('/api/dsh-hover-dict/meta.json')
             .then((res) => (res.ok ? res.json() : null))
@@ -8840,7 +10052,7 @@ window.__ModuleLoader__.load({
         const off = ux.appearance.markWords === false
     // 与 marker.js highlightCss 同一套解析：哨兵 → var(...)，hex → 原样
         const color = markColor
-    // 已掌握的淡色也照抄 highlightCss：同色掺 50% 透明（不是另造一个 opacity）
+    // 已掌握的淡色与 highlightCss 保持一致：同色掺 50% 透明（不是另造一个 opacity）
         const knownColor = `color-mix(in srgb, ${color} 50%, transparent)`
         const markOne = (word, known) => {
           if (off) return h('span', { key: word }, word)
@@ -8951,6 +10163,65 @@ window.__ModuleLoader__.load({
           field('m5', '预览', markPreview, '改上面任何一项，这句会立刻跟着变；真实对话里的着色也是即时生效的。'),
         ])
 
+      const saveTranslateApi = async () => {
+        if (apiKey.trim() === '') { setApiMessage('请填写 API Key'); return }
+        if (apiModels.length === 0) { setApiMessage('请至少勾选一个模型，或手动填一个'); return }
+        setApiBusy(true)
+        setApiMessage('')
+        try {
+          const response = await fetch('/api/dsh-hover-dict/translate/api', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              protocol: apiInfo.protocol,
+              baseUrl: apiInfo.baseUrl,
+              key: apiKey.trim(),
+              models: apiModels,
+            }),
+          })
+          const payload = await response.json().catch(() => null)
+          if (!response.ok || payload?.ok !== true) throw new Error(payload?.error?.message ?? `HTTP ${response.status}`)
+          setApiInfo(payload)
+          setApiKey('')
+          setApiMessage('已保存')
+          try { window.dispatchEvent(new Event('dsh-hover-dict:translate-api-changed')) } catch { /* ignore */ }
+        } catch (error) {
+          setApiMessage(error?.message ?? String(error))
+        } finally {
+          setApiBusy(false)
+        }
+      }
+
+      const fetchTranslateModels = async () => {
+        if (apiKey.trim() === '') { setApiMessage('先填 API Key，再获取模型'); return }
+        setApiBusy(true)
+        setApiMessage('')
+        try {
+          const saved = await fetch('/api/dsh-hover-dict/translate/api', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              protocol: apiInfo.protocol,
+              baseUrl: apiInfo.baseUrl,
+              key: apiKey.trim(),
+              models: ['__probe__'],
+            }),
+          })
+          const savedPayload = await saved.json().catch(() => null)
+          if (!saved.ok || savedPayload?.ok !== true) throw new Error(savedPayload?.error?.message ?? `HTTP ${saved.status}`)
+          const response = await fetch('/api/dsh-hover-dict/translate/models', { method: 'POST' })
+          const payload = await response.json().catch(() => null)
+          if (!response.ok || payload?.ok !== true) throw new Error(payload?.error?.message ?? `HTTP ${response.status}`)
+          setApiModels(Array.isArray(payload.models) ? payload.models : [])
+          setApiMessage(`拿到 ${payload.models?.length ?? 0} 个模型，勾选后保存`)
+        } catch (error) {
+          setApiMessage(`${error?.message ?? error}；也可以在下面手动填模型名`)
+        } finally {
+          setApiBusy(false)
+        }
+      }
+
+
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: GAP.md } }, [
         section('ui', '显示', null, [
           field('s1', '浮层释义条数',
@@ -8988,18 +10259,65 @@ window.__ModuleLoader__.load({
         markSection(),
 
         section('tr', '翻译接口',
-          '划选纯英文句子时用哪个服务。三项都不需要额外密钥。',
+          '整句翻译只在你填了自己的 API 后才可用；不填就完全不发请求。密钥只存本机插件目录，不回显。',
           [
-            field('f1', '翻译服务', h(Select, {
-              value: translator,
+            field('f1', '协议', h(Select, {
+              value: apiInfo.protocol,
               options: [
-                { value: 'auto', label: '自动（先用 Google，失败换 Bing）' },
-                { value: 'google', label: 'Google 翻译' },
-                { value: 'bing', label: 'Bing 翻译' },
-                { value: 'off', label: '关闭句子翻译' },
+                { value: 'openai', label: 'OpenAI 兼容' },
+                { value: 'anthropic', label: 'Anthropic' },
               ],
-              onChange: (value) => { setTranslator(value); writeTranslator(storage, value) },
+              onChange: (value) => setApiInfo((current) => ({ ...current, protocol: value })),
             })),
+            field('f2', '接口地址', h(Input, {
+              value: apiInfo.baseUrl,
+              placeholder: apiInfo.protocol === 'anthropic' ? 'https://api.anthropic.com/v1' : 'https://api.openai.com/v1',
+              onChange: (value) => setApiInfo((current) => ({ ...current, baseUrl: value })),
+            })),
+            field('f3', 'API Key', h(Input, {
+              type: 'password',
+              value: apiKey,
+              placeholder: apiInfo.hasKey ? `已保存 ${apiInfo.keyMask}（重新填可覆盖）` : 'sk-...',
+              onChange: setApiKey,
+            })),
+            field('f4', '模型', h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } }, [
+              h('div', { key: 'row', style: { display: 'flex', gap: 6, flexWrap: 'wrap' } }, [
+                h(Button, { key: 'fetch', onClick: fetchTranslateModels, disabled: apiBusy }, apiBusy ? '处理中…' : '获取模型'),
+                h(Button, { key: 'save', onClick: saveTranslateApi, disabled: apiBusy }, '保存配置'),
+              ]),
+              h('div', { key: 'manual', style: { display: 'flex', gap: 6 } }, [
+                h(Input, { key: 'm', value: manualModel, placeholder: '手动填模型名', onChange: setManualModel }),
+                h(Button, {
+                  key: 'add',
+                  onClick: () => {
+                    const value = manualModel.trim()
+                    if (value === '') return
+                    setApiModels((current) => (current.includes(value) ? current : [...current, value]))
+                    setManualModel('')
+                  },
+                }, '加入'),
+              ]),
+              apiModels.length === 0
+                ? h('div', { key: 'empty', className: 'hds-hint' }, '还没有模型。点「获取模型」，或手动填一个。')
+                : h('div', { key: 'list', style: { display: 'flex', flexDirection: 'column', gap: 3, maxHeight: 220, overflow: 'auto' } },
+                  apiModels.map((model) => h('label', { key: model, style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: FS.small } }, [
+                    h('input', {
+                      type: 'checkbox',
+                      checked: apiModels.includes(model),
+                      onChange: () => setApiModels((current) => current.filter((item) => item !== model)),
+                    }),
+                    model,
+                  ]))),
+            ])),
+            apiMessage === '' ? null : h(Note, { key: 'msg', tone: 'info', text: apiMessage }),
+            h('div', { key: 'off', style: { display: 'flex', alignItems: 'center', gap: 8 } }, [
+              h(Switch, {
+                checked: translator !== 'off',
+                onChange: (next) => { const value = next ? 'auto' : 'off'; setTranslator(value); writeTranslator(storage, value) },
+                label: translator !== 'off' ? '整句翻译开启' : '整句翻译关闭',
+              }),
+              h('span', { className: 'hds-hint' }, '关闭后，选中多词只查词典、不翻译'),
+            ]),
           ]),
 
         section('packs', '词库与句子库',
@@ -9911,6 +11229,7 @@ window.__ModuleLoader__.load({
       }
       return () => { try { node.remove() } catch { /* ignore */ } }
     }
+
       return { SettingsPanel, bookTab, ReviewTab, ImportTab, appearanceTab, syncedAtLabel, youdaoMode, youdaoLoginInitial, youdaoLoginErrorText, youdaoLoginReduce, youdaoLoginShouldPoll, youdaoSyncResult, YoudaoTab, readPacks, writePacks, readMaxHanRatioRaw, readTranslator, writeTranslator, translatorChain, ensureSettingsStyle }
     })()
 
@@ -10132,7 +11451,7 @@ window.__ModuleLoader__.load({
     // 词库查不到，但有释义快照（导入/有道抓回来的）→ 直接展示快照
         children.push(h('div', { key: 'gloss', className: 'hd-zh', style: { marginTop: 2 } }, String(props.gloss).trim()))
       } else {
-    // 词库未收录：老实说查不到，不假装给释义（CETgo 口径，设计 §E2）。
+    // 词库未收录：老实说查不到，不假装给释义（设计 §E2 的口径）。
     // 「仍要收藏」复用现成的 onToggleStar —— 收藏后 gloss 留空，
     // 管理台会显示未收录徽章（t2 已做）。已在生词本时这句改成状态提示。
         children.push(h(MissNotice, {
@@ -10206,15 +11525,6 @@ window.__ModuleLoader__.load({
           forms: entry.forms.map(([form]) => form),
         }))
       }
-  // AI 语境解释（模仿 Soak 词卡）：本地词典给通用释义，这里让模型结合当前句子
-  // 讲清「这个词在这句话里到底什么意思」。默认不触发，用户点按钮才花 token。
-      children.push(h(ExplainBlock, {
-        key: 'explain',
-        word: props.word ?? '',
-        sentence: props.contextSentence ?? '',
-        explain: props.explain,
-        onExplain: props.onExplain,
-      }))
       if (entry.tagsLabel.length > 0) {
         children.push(h('div', { key: 'tags', className: 'hd-tags' },
           entry.tagsLabel.map((tag) => h('span', { key: tag, className: 'hd-tag' }, tag))))
@@ -10281,7 +11591,7 @@ window.__ModuleLoader__.load({
     }
 
 /**
- * AI 语境解释区块（模仿 Soak 词卡）。
+ * AI 语境解释区块。
  *
  * 本地词典只能给通用释义，「这个词在这句话里到底什么意思」要结合上下文。
  * 这里放一个按钮，点了才请求宿主 llm；返回前显示「思考中」，返回后摊成纯文本。
@@ -10453,11 +11763,11 @@ window.__ModuleLoader__.load({
 
     // ═══ app.js ═══
     var __mod_app = (function () {
-      var { loadUx, STORAGE_KEY, tagLabel } = __mod_config
+      var { loadUx, saveUx, STORAGE_KEY, tagLabel } = __mod_config
       var { briefOf, buildIndex, buildLevelSet, describeEntry, loadDictionary, lookup } = __mod_dict
       var { fetchAsset, humanizeError } = __mod_net
       var { computeOverlayRect } = __mod_position
-      var { ensureStyle, MarkerLayerHost, PopoverBody, PhraseBody, UI_ATTR } = __mod_overlay
+      var { ensureStyle, MarkerLayerHost, MarkTogglePill, PopoverBody, PhraseBody, UI_ATTR } = __mod_overlay
       var { buildMarks, buildHighlightRanges, applyHighlights, clearHighlights, highlightCss, supportsHighlight, bindRecalcEvents, createRecalcScheduler, expandWordSet, mergeWordSet, MARK_MAX } = __mod_marker
       var { CardRoot } = __mod_card
       var { caretAtPoint, DEFAULT_MAX_HAN_RATIO, rangeRects, readSelection, sentenceAt, unionOf } = __mod_selection
@@ -10465,6 +11775,7 @@ window.__ModuleLoader__.load({
       var { wordAt, normalizeKey } = __mod_word
       var { createWordbook } = __mod_wordbook
       var { familyOf } = __mod_family
+      var { ReaderIcon, ReaderPanel } = __mod_reader_panel
       var { ensureSettingsStyle, readTranslator, SettingsPanel } = __mod_settings
 /**
  * app.js —— 状态机与 slot 注册。整个浏览器半唯一的 apply / inject 出口。
@@ -10632,6 +11943,8 @@ window.__ModuleLoader__.load({
           levelKeysCache: { level: null, map: null },
       /** AI 语境解释：只读缓存 + 三种状态（idle / loading / done / error） */
           explain: { status: 'idle', text: '', error: '', word: '', sentence: '' },
+      /** 用户是否已经填了自己的翻译 API：没填就不调用任何模型 */
+          translateReady: false,
         }
 
     /** 卸载时的清理函数栈。着色接线那一段已经要往里 push，所以放在最前面。 */
@@ -10973,6 +12286,12 @@ window.__ModuleLoader__.load({
           notify()
 
           const preference = readTranslator(storage)
+          if (runtime.translateReady !== true) {
+            runtime.translating = false
+            runtime.translateError = '未配置翻译 API，请到设置 → 英语翻译填写'
+            notify()
+            return
+          }
           if (preference === 'off') {
             runtime.translating = false
             runtime.translateError = '句子翻译已在设置里关闭'
@@ -11006,7 +12325,7 @@ window.__ModuleLoader__.load({
     /**
      * 「AI 语境解释」：把当前词和它所在的句子发给宿主，让模型结合句子解释。
      *
-     * 模仿 Soak 词卡的「AI 语境解释」：本地词典只给通用释义，语境里的具体含义
+     * 「AI 语境解释」：本地词典只给通用释义，语境里的具体含义
      * 要模型结合句子才讲得清。只在用户点按钮时触发，不自动花 token。
      */
         let explainAbort = null
@@ -11101,6 +12420,35 @@ window.__ModuleLoader__.load({
             return
           }
 
+      // 多词选区：翻译开着就翻译；翻译关着就查词典。
+      // 先查整条短语（AITD 里有大量带空格术语），查不到再把每个词拼成一句话。
+          const preference = readTranslator(storage)
+          if (preference === 'off' || runtime.translateReady !== true) {
+            const key = normalizeKey(selection.text)
+            const hit = lookupWord(key)
+            if (hit !== null) {
+              runtime.result = hit
+              runtime.entryRaw = hit.entry
+              runtime.mode = 'card'
+              runtime.placement = placeFor('card', bounds)
+              notify()
+              return
+            }
+            const parts = selection.text.split(/\s+/).map((item) => item.replace(/^[^A-Za-z]+|[^A-Za-z'-]+$/g, '')).filter(Boolean)
+            const bits = parts.slice(0, 12).map((item) => {
+              const wordHit = lookupWord(normalizeKey(item))
+              return wordHit ? `${item}：${wordHit.brief.zh}` : `${item}：未收录`
+            })
+            runtime.mode = 'notice'
+            runtime.missKey = ''
+            runtime.notice = bits.length > 0
+              ? `短语未收录，逐词：${bits.join('；')}`
+              : '词库未收录这个短语'
+            runtime.placement = placeFor('popover', bounds)
+            notify()
+            return
+          }
+
           runtime.mode = 'phrase'
           runtime.placement = placeFor('popover', bounds)
           notify()
@@ -11120,8 +12468,8 @@ window.__ModuleLoader__.load({
         const pickWordAt = (x, y) => {
           const caret = caretAtPoint(doc, x, y)
           if (caret === null) return false
-      // 只处理对话正文里的字
-          if (!inChatRegion(caret.node.parentElement)) return false
+      // 只处理对话正文与阅读台正文里的字
+          if (!inLookupRegion(caret.node.parentElement)) return false
           if (inComposer(caret.node.parentElement)) return false
       // preferLeft：点在词的最后一个字母右半边时 offset 会等于词尾，
       // 不向左借一格就取不到词。
@@ -11206,10 +12554,11 @@ window.__ModuleLoader__.load({
           }
         }
 
-        const inChatRegion = (node) => {
+        const inLookupRegion = (node) => {
           if (!node || typeof node.closest !== 'function') return false
           try {
-            return node.closest(SELECTORS.chatRegion) !== null
+            return node.closest(SELECTORS.allowedRoot) !== null
+              || node.closest(SELECTORS.readerRoot) !== null
           } catch {
             return false
           }
@@ -11255,10 +12604,10 @@ window.__ModuleLoader__.load({
         const trySelection = () => {
           const selection = readSelection(doc, { maxHanRatio: readMaxHanRatio(storage) })
           if (selection === null || selection.collapsed) return false
-      // 选区必须落在对话正文里。输入框里选中文字是想复制或替换，不是查词。
+      // 选区必须落在对话正文或阅读台正文里。输入框里选中文字是想复制或替换，不是查词。
           const anchorNode = currentSelectionNode(doc)
           if (anchorNode === null) return false
-          if (!inChatRegion(anchorNode)) return false
+          if (!inLookupRegion(anchorNode)) return false
           if (inComposer(anchorNode)) return false
           if (selection.text === lastText && runtime.mode !== 'none') return true
           lastText = selection.text
@@ -11448,6 +12797,13 @@ window.__ModuleLoader__.load({
           },
           actions: {
             onRetry: () => { void ensureDictionary() },
+            onToggleMark: () => {
+              const next = runtime.ux.appearance.markWords === false
+              try { saveUx(storage, { appearance: { markWords: next } }) } catch { /* ignore */ }
+              reloadUx()
+              notify()
+              try { markScheduler.request() } catch { /* ignore */ }
+            },
             onClose: () => clearAll(),
             onExpand: () => {
               if (runtime.mode !== 'popover' || runtime.selection === null) return
@@ -11470,7 +12826,7 @@ window.__ModuleLoader__.load({
          *
          * 用 add(key,'manual') 而不是 toggle：notice 形态下用户点的是
          * 「要收下它」，不是「切换状态」。gloss 留空 —— 我们确实没有释义，
-         * 不编一个出来（CETgo 口径）。管理台会给它「未收录」徽章。
+         * 不编一个出来（不假装给释义）。管理台会给它「未收录」徽章。
          */
             onSaveMiss: () => {
               const key = runtime.missKey
@@ -11516,6 +12872,24 @@ window.__ModuleLoader__.load({
         }))
 
         dispose.push(slots.inject('shell.overlay', register))
+
+    // 阅读台：main 面板 + 侧边栏图标共用同一个 id。
+    // main 是 keyed 插槽：点侧边栏这一项时，宿主按这个 key 切中央面板。
+        const READER_PANEL_ID = 'hover-dict-reader'
+        try {
+          dispose.push(slots.inject('main', () => slots.register({
+            name: 'main',
+            key: READER_PANEL_ID,
+          }, ReaderPanel)))
+          dispose.push(slots.inject('sidebar.panellist', () => slots.register({
+            name: 'sidebar.panellist',
+            id: READER_PANEL_ID,
+            order: 40,
+            label: () => '阅读台',
+          }, ReaderIcon)))
+        } catch (error) {
+          warn('阅读台面板挂载失败（不影响查词）', error)
+        }
 
     // 设置页：注册到设置面板左侧导航（和你看到的「通用设置 / 模型 / 费用」并列）。
     //
@@ -11666,6 +13040,23 @@ window.__ModuleLoader__.load({
             })
             .catch(() => { /* 拿不到就算了 */ })
         } catch { /* ignore */ }
+        const syncTranslateReady = () => {
+          try {
+            fetch('/api/dsh-hover-dict/translate/api')
+              .then((res) => (res.ok ? res.json() : null))
+              .then((data) => {
+                runtime.translateReady = data?.configured === true
+                notify()
+              })
+              .catch(() => { /* 拿不到就按未配置处理 */ })
+          } catch { /* ignore */ }
+        }
+        syncTranslateReady()
+        try {
+          const onApiChanged = () => syncTranslateReady()
+          window?.addEventListener?.('dsh-hover-dict:translate-api-changed', onApiChanged)
+          dispose.push(() => window?.removeEventListener?.('dsh-hover-dict:translate-api-changed', onApiChanged))
+        } catch { /* ignore */ }
         void ensureRoots()
         void setupWordbook()
 
@@ -11728,6 +13119,12 @@ window.__ModuleLoader__.load({
           key: 'markers',
           marks,
           appearance: ux?.appearance,
+        }))
+
+        children.push(h(MarkTogglePill, {
+          key: 'mark-toggle',
+          on: ux?.appearance?.markWords !== false,
+          onToggle: () => actions.onToggleMark?.(),
         }))
 
         if (mode === 'popover' && placement && result) {
@@ -11893,6 +13290,7 @@ window.__ModuleLoader__.load({
     exports.AGAIN_DELAY_MS = __mod_srs.AGAIN_DELAY_MS
     exports.AHEAD_COUNT = __mod_review.AHEAD_COUNT
     exports.API_PREFIX = __mod_net.API_PREFIX
+    exports.ARTICLE_EXTENSIONS = __mod_reader.ARTICLE_EXTENSIONS
     exports.C = __mod_ui.C
     exports.CardRoot = __mod_card.CardRoot
     exports.DAY_MS = __mod_srs.DAY_MS
@@ -11927,6 +13325,7 @@ window.__ModuleLoader__.load({
     exports.MAX_SENTENCE_CHARS = __mod_selection.MAX_SENTENCE_CHARS
     exports.MAX_WORD_LEN = __mod_word.MAX_WORD_LEN
     exports.MUTATION_DEBOUNCE_MS = __mod_marker.MUTATION_DEBOUNCE_MS
+    exports.MarkTogglePill = __mod_overlay.MarkTogglePill
     exports.MarkerLayer = __mod_marker.MarkerLayer
     exports.MarkerLayerHost = __mod_overlay.MarkerLayerHost
     exports.MissNotice = __mod_card.MissNotice
@@ -11937,6 +13336,8 @@ window.__ModuleLoader__.load({
     exports.PronounceButton = __mod_review.PronounceButton
     exports.RADIUS = __mod_ui.RADIUS
     exports.REVIEW_FILTERS = __mod_review.REVIEW_FILTERS
+    exports.ReaderIcon = __mod_reader_panel.ReaderIcon
+    exports.ReaderPanel = __mod_reader_panel.ReaderPanel
     exports.ReviewCardBack = __mod_review.ReviewCardBack
     exports.ReviewTab = __mod_settings.ReviewTab
     exports.SCROLL_THROTTLE_MS = __mod_marker.SCROLL_THROTTLE_MS
@@ -11960,6 +13361,7 @@ window.__ModuleLoader__.load({
     exports.anchorOf = __mod_anchor.anchorOf
     exports.appearanceTab = __mod_settings.appearanceTab
     exports.applyHighlights = __mod_marker.applyHighlights
+    exports.articleTitle = __mod_reader.articleTitle
     exports.attachDrag = __mod_drag.attachDrag
     exports.bindRecalcEvents = __mod_marker.bindRecalcEvents
     exports.blockerOf = __mod_marker.blockerOf
@@ -11991,6 +13393,7 @@ window.__ModuleLoader__.load({
     exports.createRecalcScheduler = __mod_marker.createRecalcScheduler
     exports.createWordbook = __mod_wordbook.createWordbook
     exports.cullToViewport = __mod_marker.cullToViewport
+    exports.decodeArticleBytes = __mod_reader.decodeArticleBytes
     exports.defaultSrs = __mod_srs.defaultSrs
     exports.describeEntry = __mod_dict.describeEntry
     exports.detectImportFormat = __mod_importer.detectImportFormat
@@ -12010,6 +13413,7 @@ window.__ModuleLoader__.load({
     exports.humanizeError = __mod_net.humanizeError
     exports.inflectionsOf = __mod_family.inflectionsOf
     exports.isAnchorStale = __mod_anchor.isAnchorStale
+    exports.isArticleFile = __mod_reader.isArticleFile
     exports.isEligibleTarget = __mod_hit.isEligibleTarget
     exports.isJoiner = __mod_word.isJoiner
     exports.isProgrammaticScroll = __mod_hit.isProgrammaticScroll
@@ -12032,9 +13436,12 @@ window.__ModuleLoader__.load({
     exports.normalizeMarkColor = __mod_config.normalizeMarkColor
     exports.normalizeSrs = __mod_srs.normalizeSrs
     exports.normalizeViewport = __mod_marker.normalizeViewport
+    exports.parseArticle = __mod_reader.parseArticle
     exports.parseForms = __mod_dict.parseForms
     exports.parseImportDetailed = __mod_importer.parseImportDetailed
     exports.parseImportText = __mod_wordbook.parseImportText
+    exports.parseMarkdown = __mod_reader.parseMarkdown
+    exports.parsePlainText = __mod_reader.parsePlainText
     exports.pickUpgradeTarget = __mod_card.pickUpgradeTarget
     exports.posLabel = __mod_dict.posLabel
     exports.queueForDirection = __mod_review.queueForDirection
@@ -12044,6 +13451,7 @@ window.__ModuleLoader__.load({
     exports.readSelection = __mod_selection.readSelection
     exports.readTranslator = __mod_settings.readTranslator
     exports.rectsOf = __mod_selection.rectsOf
+    exports.renderArticle = __mod_reader.renderArticle
     exports.resolveRoots = __mod_marker.resolveRoots
     exports.roundSummary = __mod_review.roundSummary
     exports.sameWord = __mod_anchor.sameWord

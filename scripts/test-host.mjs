@@ -1135,6 +1135,64 @@ console.log('\n[7] 词库缺失与禁用')
     await bManager.disposeAll()
   }
 
+  console.log('\n[9] 阅读台：列目录 / 读文件 / 原地保存')
+
+  const readerHome = mkdtempSync(join(tmpdir(), 'dhd-reader-'))
+  const articleDir = join(readerHome, 'docs')
+  mkdirSync(articleDir, { recursive: true })
+  const articleA = join(articleDir, 'a.md')
+  writeFileSync(articleA, '# 标题\n\n第一段。\n', 'utf8')
+  writeFileSync(join(articleDir, 'note.txt'), '纯文本内容\n', 'utf8')
+  writeFileSync(join(articleDir, 'skip.pdf'), 'x', 'utf8')
+  const rServer = await serve({ dataDir: readerHome })
+  try {
+    const setDir = await fetch(`${rServer.origin}/reader/dir`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ dir: articleDir }),
+    })
+    record('POST reader/dir → 200', setDir.status === 200, `status=${setDir.status}`)
+
+    const listRes = await fetch(`${rServer.origin}/reader/list`)
+    const list = await listRes.json()
+    const names = (list.files ?? []).map((f) => f.name).sort()
+    record('reader/list 只列 .md/.txt', JSON.stringify(names) === JSON.stringify(['a.md', 'note.txt']), JSON.stringify(names))
+
+    const fileRes = await fetch(`${rServer.origin}/reader/file?name=a.md`)
+    const file = await fileRes.json()
+    const text = Buffer.from(file.bytes ?? '', 'base64').toString('utf8')
+    record('GET reader/file 返回原文与 mtime', file.ok === true && text.includes('第一段') && typeof file.mtime === 'number', `mtime=${file.mtime}`)
+
+    const newText = '# 改过的标题\n\n第二段。\n'
+    const saveRes = await fetch(`${rServer.origin}/reader/file`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'a.md', content: newText, mtime: file.mtime }),
+    })
+    const saved = await saveRes.json()
+    record('POST reader/file 保存 → 200', saveRes.status === 200 && saved.ok === true, `status=${saveRes.status}`)
+    record('保存后磁盘内容已更新', readFileSync(articleA, 'utf8') === newText, readFileSync(articleA, 'utf8').slice(0, 12))
+
+    const staleRes = await fetch(`${rServer.origin}/reader/file`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'a.md', content: '过期覆盖', mtime: 1 }),
+    })
+    record('mtime 冲突时拒绝覆盖 → 409', staleRes.status === 409, `status=${staleRes.status}`)
+    record('冲突后原内容未被覆盖', readFileSync(articleA, 'utf8') === newText)
+
+    const travRes = await fetch(`${rServer.origin}/reader/file`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: '../evil.md', content: 'x', mtime: 0 }),
+    })
+    record('路径穿越被拒 → 404', travRes.status === 404, `status=${travRes.status}`)
+
+    const badExt = await fetch(`${rServer.origin}/reader/file`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'skip.pdf', content: 'x', mtime: 0 }),
+    })
+    record('非 .md/.txt 保存被拒 → 404', badExt.status === 404, `status=${badExt.status}`)
+  } finally {
+    await rServer.close()
+    rmSync(readerHome, { recursive: true, force: true })
+  }
+
   const failed = results.filter((item) => !item.ok)
   console.log(`\n================ ${results.length - failed.length}/${results.length} 通过 ================`)
   if (failed.length > 0) {

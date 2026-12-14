@@ -362,14 +362,20 @@ const CSS = `
 .hds-badge-builtin { color: var(--dsw-alias-label-secondary, #5c5c5c); border-color: var(--dsw-alias-border-l2, rgba(0,0,0,.18)); }
 
 /* ── 词表 ─────────────────────────────────────────────────────────────── */
-.hds-table { display: flex; flex-direction: column; border-radius: 11px; overflow: hidden;
-  border: 1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.10)); }
+/* overflow 必须是 auto，不能是 hidden：六列的最小宽度加起来超过窄窗口时，
+   hidden 会把「操作」列右侧的按钮直接裁掉 —— 看得见半截、点不到。
+   改成可横向滚动 + 给行一个下限宽度，窄窗口最多要横滑，不会丢掉按钮。
+   scroll-margin-top 给固定页签留位置：翻页后 scrollIntoView 到这里不会顶到页签底下。 */
+.hds-table { display: flex; flex-direction: column; border-radius: 11px; overflow: auto;
+  border: 1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.10));
+  scroll-margin-top: 72px; }
 .hds-thead, .hds-trow {
   display: grid;
-  grid-template-columns: 28px minmax(96px, 1.3fr) 78px 96px 74px minmax(120px, 1fr);
+  grid-template-columns: 28px minmax(92px, 1.25fr) 74px 88px 68px minmax(140px, 1.15fr);
   gap: 10px;
   align-items: center;
   padding: 8px 12px;
+  min-width: 540px;
 }
 .hds-thead {
   background: color-mix(in srgb, var(--dsw-alias-bg-layer-1, #f7f7f8) 92%, transparent);
@@ -397,7 +403,11 @@ const CSS = `
 }
 .hds-cell-head button:hover { color: var(--dsw-alias-brand-primary, #4d6bfe); border-bottom-color: currentColor; }
 .hds-cell-dim { font-size: 11.5px; color: var(--dsw-alias-label-secondary, #5c5c5c); font-variant-numeric: tabular-nums; }
-.hds-cell-ops { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+/* 状态下拉独占一行（宽度撑满列），两个按钮排第二行。
+   一行里硬塞「下拉 + 备注 + 移出」需要的宽度远大于列宽，会被裁。 */
+.hds-cell-ops { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; min-width: 0; }
+.hds-cell-ops > * { min-width: 0; max-width: 100%; box-sizing: border-box; }
+.hds-cell-ops select { flex: 1 1 100%; width: 100%; box-sizing: border-box; }
 
 .hds-detail {
   grid-column: 1 / -1;
@@ -923,6 +933,8 @@ export function bookTab(ctx) {
   const [bookFilter, setBookFilter] = useState('all')
   const [sortMode, setSortMode] = useState('recent')
   const [page, setPage] = useState(0)
+  /** 词表容器：翻页后滚回它的顶部。 */
+  const tableRef = useRef(null)
   const [expanded, setExpanded] = useState(null)
   const [selected, setSelected] = useState([])
   const [removing, setRemoving] = useState(null)
@@ -947,6 +959,19 @@ export function bookTab(ctx) {
   const rows = sorted.slice(safePage * pageSize, safePage * pageSize + pageSize)
   const pageHeads = rows.map((row) => row.head)
   const allOnPageSelected = pageHeads.length > 0 && pageHeads.every((head) => selected.includes(head))
+
+  /**
+   * 翻页。改页之后把词表滚回顶部：一页 20 行比可视区还高，
+   * 不滚的话翻过去还停在上半页，看到的是新一页的中间。
+   * 表格顶部位置不随翻页变化，所以这里可以直接滚，不必等重渲染。
+   * 顺手收起展开的详情行 —— 它属于上一页的那个词。
+   */
+  const goPage = (next) => {
+    setExpanded(null)
+    setPage(next)
+    const el = tableRef.current
+    if (el && typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'start' })
+  }
 
   const toggleSelect = (head, on) => {
     setSelected((prev) => {
@@ -1085,7 +1110,7 @@ export function bookTab(ctx) {
           all.length === 0
             ? '还没有生词。在对话里点开一个词，点标题旁边的 ☆ 就能收进来。'
             : '当前筛选下没有词。换个状态或词书试试。')
-        : h('div', { key: 'table', className: 'hds-table' }, [
+        : h('div', { key: 'table', className: 'hds-table', ref: tableRef }, [
           h('div', { key: 'thead', className: 'hds-thead' }, [
             h('span', { key: 'c' }, h(Checkbox, {
               checked: allOnPageSelected,
@@ -1187,8 +1212,8 @@ export function bookTab(ctx) {
         ]),
         pageCount > 1
           ? h('span', { key: 'btns', style: { display: 'flex', gap: GAP.xs } }, [
-            h(Button, { key: 'prev', label: '上一页', size: 'sm', disabled: safePage <= 0, onClick: () => setPage(Math.max(0, safePage - 1)) }),
-            h(Button, { key: 'next', label: '下一页', size: 'sm', disabled: safePage >= pageCount - 1, onClick: () => setPage(Math.min(pageCount - 1, safePage + 1)) }),
+            h(Button, { key: 'prev', label: '上一页', size: 'sm', disabled: safePage <= 0, onClick: () => goPage(Math.max(0, safePage - 1)) }),
+            h(Button, { key: 'next', label: '下一页', size: 'sm', disabled: safePage >= pageCount - 1, onClick: () => goPage(Math.min(pageCount - 1, safePage + 1)) }),
           ])
           : null,
       ]),
@@ -1272,7 +1297,7 @@ function HeatGrid(props) {
   ])
 }
 
-/** 行内详情：词库释义 / 音标 / 例句；查不到就老实说查不到（CETgo 口径）。 */
+/** 行内详情：词库释义 / 音标 / 例句；查不到就老实说查不到（不假装给释义）。 */
 function EntryDetail(props) {
   const { h, P, entry, dict, noteEditing, noteDraft, setNoteDraft } = props
   const { Input, Note, C, FS } = P
@@ -1788,12 +1813,28 @@ export function appearanceTab(ctx) {
   const field = (key, label, control, hint) => h(Field, { key, label, hint }, control)
 
   const [translator, setTranslator] = useState(() => readTranslator(storage))
+  const [apiInfo, setApiInfo] = useState({ configured: false, protocol: 'openai', baseUrl: '', keyMask: '', models: [] })
+  const [apiKey, setApiKey] = useState('')
+  const [apiModels, setApiModels] = useState([])
+  const [apiBusy, setApiBusy] = useState(false)
+  const [apiMessage, setApiMessage] = useState('')
+  const [manualModel, setManualModel] = useState('')
   const [packs, setPacks] = useState(() => readPacks(storage))
   const [maxHanRatio, setMaxHanRatio] = useState(() => readMaxHanRatioRaw(storage))
   const [dictInfo, setDictInfo] = useState(null)
 
   useEffect(() => {
     let alive = true
+    try {
+      fetch('/api/dsh-hover-dict/translate/api')
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (!alive || !data) return
+          setApiInfo(data)
+          setApiModels(Array.isArray(data.models) ? data.models : [])
+        })
+        .catch(() => { /* 拿不到就保持未配置 */ })
+    } catch { /* ignore */ }
     try {
       fetch('/api/dsh-hover-dict/meta.json')
         .then((res) => (res.ok ? res.json() : null))
@@ -1829,7 +1870,7 @@ export function appearanceTab(ctx) {
     const off = ux.appearance.markWords === false
     // 与 marker.js highlightCss 同一套解析：哨兵 → var(...)，hex → 原样
     const color = markColor
-    // 已掌握的淡色也照抄 highlightCss：同色掺 50% 透明（不是另造一个 opacity）
+    // 已掌握的淡色与 highlightCss 保持一致：同色掺 50% 透明（不是另造一个 opacity）
     const knownColor = `color-mix(in srgb, ${color} 50%, transparent)`
     const markOne = (word, known) => {
       if (off) return h('span', { key: word }, word)
@@ -1940,6 +1981,65 @@ export function appearanceTab(ctx) {
       field('m5', '预览', markPreview, '改上面任何一项，这句会立刻跟着变；真实对话里的着色也是即时生效的。'),
     ])
 
+  const saveTranslateApi = async () => {
+    if (apiKey.trim() === '') { setApiMessage('请填写 API Key'); return }
+    if (apiModels.length === 0) { setApiMessage('请至少勾选一个模型，或手动填一个'); return }
+    setApiBusy(true)
+    setApiMessage('')
+    try {
+      const response = await fetch('/api/dsh-hover-dict/translate/api', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          protocol: apiInfo.protocol,
+          baseUrl: apiInfo.baseUrl,
+          key: apiKey.trim(),
+          models: apiModels,
+        }),
+      })
+      const payload = await response.json().catch(() => null)
+      if (!response.ok || payload?.ok !== true) throw new Error(payload?.error?.message ?? `HTTP ${response.status}`)
+      setApiInfo(payload)
+      setApiKey('')
+      setApiMessage('已保存')
+      try { window.dispatchEvent(new Event('dsh-hover-dict:translate-api-changed')) } catch { /* ignore */ }
+    } catch (error) {
+      setApiMessage(error?.message ?? String(error))
+    } finally {
+      setApiBusy(false)
+    }
+  }
+
+  const fetchTranslateModels = async () => {
+    if (apiKey.trim() === '') { setApiMessage('先填 API Key，再获取模型'); return }
+    setApiBusy(true)
+    setApiMessage('')
+    try {
+      const saved = await fetch('/api/dsh-hover-dict/translate/api', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          protocol: apiInfo.protocol,
+          baseUrl: apiInfo.baseUrl,
+          key: apiKey.trim(),
+          models: ['__probe__'],
+        }),
+      })
+      const savedPayload = await saved.json().catch(() => null)
+      if (!saved.ok || savedPayload?.ok !== true) throw new Error(savedPayload?.error?.message ?? `HTTP ${saved.status}`)
+      const response = await fetch('/api/dsh-hover-dict/translate/models', { method: 'POST' })
+      const payload = await response.json().catch(() => null)
+      if (!response.ok || payload?.ok !== true) throw new Error(payload?.error?.message ?? `HTTP ${response.status}`)
+      setApiModels(Array.isArray(payload.models) ? payload.models : [])
+      setApiMessage(`拿到 ${payload.models?.length ?? 0} 个模型，勾选后保存`)
+    } catch (error) {
+      setApiMessage(`${error?.message ?? error}；也可以在下面手动填模型名`)
+    } finally {
+      setApiBusy(false)
+    }
+  }
+
+
   return h('div', { style: { display: 'flex', flexDirection: 'column', gap: GAP.md } }, [
     section('ui', '显示', null, [
       field('s1', '浮层释义条数',
@@ -1977,18 +2077,65 @@ export function appearanceTab(ctx) {
     markSection(),
 
     section('tr', '翻译接口',
-      '划选纯英文句子时用哪个服务。三项都不需要额外密钥。',
+      '整句翻译只在你填了自己的 API 后才可用；不填就完全不发请求。密钥只存本机插件目录，不回显。',
       [
-        field('f1', '翻译服务', h(Select, {
-          value: translator,
+        field('f1', '协议', h(Select, {
+          value: apiInfo.protocol,
           options: [
-            { value: 'auto', label: '自动（先用 Google，失败换 Bing）' },
-            { value: 'google', label: 'Google 翻译' },
-            { value: 'bing', label: 'Bing 翻译' },
-            { value: 'off', label: '关闭句子翻译' },
+            { value: 'openai', label: 'OpenAI 兼容' },
+            { value: 'anthropic', label: 'Anthropic' },
           ],
-          onChange: (value) => { setTranslator(value); writeTranslator(storage, value) },
+          onChange: (value) => setApiInfo((current) => ({ ...current, protocol: value })),
         })),
+        field('f2', '接口地址', h(Input, {
+          value: apiInfo.baseUrl,
+          placeholder: apiInfo.protocol === 'anthropic' ? 'https://api.anthropic.com/v1' : 'https://api.openai.com/v1',
+          onChange: (value) => setApiInfo((current) => ({ ...current, baseUrl: value })),
+        })),
+        field('f3', 'API Key', h(Input, {
+          type: 'password',
+          value: apiKey,
+          placeholder: apiInfo.hasKey ? `已保存 ${apiInfo.keyMask}（重新填可覆盖）` : 'sk-...',
+          onChange: setApiKey,
+        })),
+        field('f4', '模型', h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } }, [
+          h('div', { key: 'row', style: { display: 'flex', gap: 6, flexWrap: 'wrap' } }, [
+            h(Button, { key: 'fetch', onClick: fetchTranslateModels, disabled: apiBusy }, apiBusy ? '处理中…' : '获取模型'),
+            h(Button, { key: 'save', onClick: saveTranslateApi, disabled: apiBusy }, '保存配置'),
+          ]),
+          h('div', { key: 'manual', style: { display: 'flex', gap: 6 } }, [
+            h(Input, { key: 'm', value: manualModel, placeholder: '手动填模型名', onChange: setManualModel }),
+            h(Button, {
+              key: 'add',
+              onClick: () => {
+                const value = manualModel.trim()
+                if (value === '') return
+                setApiModels((current) => (current.includes(value) ? current : [...current, value]))
+                setManualModel('')
+              },
+            }, '加入'),
+          ]),
+          apiModels.length === 0
+            ? h('div', { key: 'empty', className: 'hds-hint' }, '还没有模型。点「获取模型」，或手动填一个。')
+            : h('div', { key: 'list', style: { display: 'flex', flexDirection: 'column', gap: 3, maxHeight: 220, overflow: 'auto' } },
+              apiModels.map((model) => h('label', { key: model, style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: FS.small } }, [
+                h('input', {
+                  type: 'checkbox',
+                  checked: apiModels.includes(model),
+                  onChange: () => setApiModels((current) => current.filter((item) => item !== model)),
+                }),
+                model,
+              ]))),
+        ])),
+        apiMessage === '' ? null : h(Note, { key: 'msg', tone: 'info', text: apiMessage }),
+        h('div', { key: 'off', style: { display: 'flex', alignItems: 'center', gap: 8 } }, [
+          h(Switch, {
+            checked: translator !== 'off',
+            onChange: (next) => { const value = next ? 'auto' : 'off'; setTranslator(value); writeTranslator(storage, value) },
+            label: translator !== 'off' ? '整句翻译开启' : '整句翻译关闭',
+          }),
+          h('span', { className: 'hds-hint' }, '关闭后，选中多词只查词典、不翻译'),
+        ]),
       ]),
 
     section('packs', '词库与句子库',

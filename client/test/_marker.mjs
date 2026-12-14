@@ -262,7 +262,7 @@ const walkerDoc = {
     let index = 0
     return { nextNode: () => list[index++] ?? null }
   },
-  querySelectorAll: () => [article],
+  querySelectorAll: (sel) => (sel === '[data-chat-flow-kind="assistant-step"]' ? [article] : []),
 }
 const walkerHits = scanTextNodes({ doc: walkerDoc, keys: scanKeys })
 ok('TreeWalker 路径被走到', walkerCalls === 1, `${walkerCalls} 次`)

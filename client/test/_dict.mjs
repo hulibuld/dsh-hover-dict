@@ -33,7 +33,7 @@ const d = describeEntry(entries.run)
 console.log('describeEntry(run): senses=', d.senses.length, 'forms=', d.forms.length, 'examples=', d.examples.length, 'tags=', d.tagsLabel)
 console.log('  first sense:', JSON.stringify(d.senses[0]).slice(0, 140))
 
-// ── 分级词表（模仿 Soak 的「生词判定词表」）───────────────────────────
+// ── 分级词表（按考试大纲分级的「生词判定词表」）───────────────────────────
 console.log('\n[分级词表 buildLevelSet]')
 const cet4Tags = knownTagsFor('cet4')
 t('knownTagsFor(cet4) 含 zk/gk/cet4', cet4Tags.has('zk') && cet4Tags.has('gk') && cet4Tags.has('cet4'))

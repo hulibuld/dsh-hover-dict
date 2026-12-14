@@ -23,8 +23,10 @@
  * @type {Readonly<Record<string, string>>}
  */
 export const SELECTORS = Object.freeze({
-  /** 允许查词的最外层容器 */
+  /** 允许查词的最外层容器（对话正文） */
   allowedRoot: '[data-chat-flow-kind="assistant-step"]',
+  /** 阅读台正文根节点：同样允许查词与标红 */
+  readerRoot: '[data-hover-dict-reader]',
   /** 消息区（用于确认确实在对话里） */
   chatRegion: '[data-conversation-region="chat"]',
   /** 滚动容器（挂滚动监听用） */
@@ -107,7 +109,9 @@ export function isEligibleTarget(el, options) {
   // instanceof 会假阴性。有 closest 就按元素用。
   if (typeof el.closest !== 'function') return { ok: false, reason: 'no-target' }
 
-  if (el.closest(SELECTORS.allowedRoot) === null) return { ok: false, reason: 'outside' }
+  if (el.closest(SELECTORS.allowedRoot) === null && el.closest(SELECTORS.readerRoot) === null) {
+    return { ok: false, reason: 'outside' }
+  }
 
   for (const blocker of HIT_BLOCKERS) {
     let hit = false

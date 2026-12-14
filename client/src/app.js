@@ -8,11 +8,11 @@
  * 点击与划选是明确的动作，不需要猜。
  */
 
-import { loadUx, STORAGE_KEY, tagLabel } from './config.js'
+import { loadUx, saveUx, STORAGE_KEY, tagLabel } from './config.js'
 import { briefOf, buildIndex, buildLevelSet, describeEntry, loadDictionary, lookup } from './dict.js'
 import { fetchAsset, humanizeError } from './net.js'
 import { computeOverlayRect } from './position.js'
-import { ensureStyle, MarkerLayerHost, PopoverBody, PhraseBody, UI_ATTR } from './overlay.js'
+import { ensureStyle, MarkerLayerHost, MarkTogglePill, PopoverBody, PhraseBody, UI_ATTR } from './overlay.js'
 import {
   buildMarks, buildHighlightRanges, applyHighlights, clearHighlights, highlightCss,
   supportsHighlight, bindRecalcEvents, createRecalcScheduler,
@@ -24,6 +24,7 @@ import { SELECTORS } from './hit.js'
 import { wordAt, normalizeKey } from './word.js'
 import { createWordbook } from './wordbook.js'
 import { familyOf } from './family.js'
+import { ReaderIcon, ReaderPanel } from './reader-panel.js'
 import { ensureSettingsStyle, readTranslator, SettingsPanel } from './settings.js'
 
 /** 设置页里那个导航项的稳定键。改它等于让用户已记住的入口位置失效。 */
@@ -181,6 +182,8 @@ export function apply(ctx) {
       levelKeysCache: { level: null, map: null },
       /** AI 语境解释：只读缓存 + 三种状态（idle / loading / done / error） */
       explain: { status: 'idle', text: '', error: '', word: '', sentence: '' },
+      /** 用户是否已经填了自己的翻译 API：没填就不调用任何模型 */
+      translateReady: false,
     }
 
     /** 卸载时的清理函数栈。着色接线那一段已经要往里 push，所以放在最前面。 */
@@ -522,6 +525,12 @@ export function apply(ctx) {
       notify()
 
       const preference = readTranslator(storage)
+      if (runtime.translateReady !== true) {
+        runtime.translating = false
+        runtime.translateError = '未配置翻译 API，请到设置 → 英语翻译填写'
+        notify()
+        return
+      }
       if (preference === 'off') {
         runtime.translating = false
         runtime.translateError = '句子翻译已在设置里关闭'
@@ -555,7 +564,7 @@ export function apply(ctx) {
     /**
      * 「AI 语境解释」：把当前词和它所在的句子发给宿主，让模型结合句子解释。
      *
-     * 模仿 Soak 词卡的「AI 语境解释」：本地词典只给通用释义，语境里的具体含义
+     * 「AI 语境解释」：本地词典只给通用释义，语境里的具体含义
      * 要模型结合句子才讲得清。只在用户点按钮时触发，不自动花 token。
      */
     let explainAbort = null
@@ -650,6 +659,35 @@ export function apply(ctx) {
         return
       }
 
+      // 多词选区：翻译开着就翻译；翻译关着就查词典。
+      // 先查整条短语（AITD 里有大量带空格术语），查不到再把每个词拼成一句话。
+      const preference = readTranslator(storage)
+      if (preference === 'off' || runtime.translateReady !== true) {
+        const key = normalizeKey(selection.text)
+        const hit = lookupWord(key)
+        if (hit !== null) {
+          runtime.result = hit
+          runtime.entryRaw = hit.entry
+          runtime.mode = 'card'
+          runtime.placement = placeFor('card', bounds)
+          notify()
+          return
+        }
+        const parts = selection.text.split(/\s+/).map((item) => item.replace(/^[^A-Za-z]+|[^A-Za-z'-]+$/g, '')).filter(Boolean)
+        const bits = parts.slice(0, 12).map((item) => {
+          const wordHit = lookupWord(normalizeKey(item))
+          return wordHit ? `${item}：${wordHit.brief.zh}` : `${item}：未收录`
+        })
+        runtime.mode = 'notice'
+        runtime.missKey = ''
+        runtime.notice = bits.length > 0
+          ? `短语未收录，逐词：${bits.join('；')}`
+          : '词库未收录这个短语'
+        runtime.placement = placeFor('popover', bounds)
+        notify()
+        return
+      }
+
       runtime.mode = 'phrase'
       runtime.placement = placeFor('popover', bounds)
       notify()
@@ -669,8 +707,8 @@ export function apply(ctx) {
     const pickWordAt = (x, y) => {
       const caret = caretAtPoint(doc, x, y)
       if (caret === null) return false
-      // 只处理对话正文里的字
-      if (!inChatRegion(caret.node.parentElement)) return false
+      // 只处理对话正文与阅读台正文里的字
+      if (!inLookupRegion(caret.node.parentElement)) return false
       if (inComposer(caret.node.parentElement)) return false
       // preferLeft：点在词的最后一个字母右半边时 offset 会等于词尾，
       // 不向左借一格就取不到词。
@@ -755,10 +793,11 @@ export function apply(ctx) {
       }
     }
 
-    const inChatRegion = (node) => {
+    const inLookupRegion = (node) => {
       if (!node || typeof node.closest !== 'function') return false
       try {
-        return node.closest(SELECTORS.chatRegion) !== null
+        return node.closest(SELECTORS.allowedRoot) !== null
+          || node.closest(SELECTORS.readerRoot) !== null
       } catch {
         return false
       }
@@ -804,10 +843,10 @@ export function apply(ctx) {
     const trySelection = () => {
       const selection = readSelection(doc, { maxHanRatio: readMaxHanRatio(storage) })
       if (selection === null || selection.collapsed) return false
-      // 选区必须落在对话正文里。输入框里选中文字是想复制或替换，不是查词。
+      // 选区必须落在对话正文或阅读台正文里。输入框里选中文字是想复制或替换，不是查词。
       const anchorNode = currentSelectionNode(doc)
       if (anchorNode === null) return false
-      if (!inChatRegion(anchorNode)) return false
+      if (!inLookupRegion(anchorNode)) return false
       if (inComposer(anchorNode)) return false
       if (selection.text === lastText && runtime.mode !== 'none') return true
       lastText = selection.text
@@ -997,6 +1036,13 @@ export function apply(ctx) {
       },
       actions: {
         onRetry: () => { void ensureDictionary() },
+        onToggleMark: () => {
+          const next = runtime.ux.appearance.markWords === false
+          try { saveUx(storage, { appearance: { markWords: next } }) } catch { /* ignore */ }
+          reloadUx()
+          notify()
+          try { markScheduler.request() } catch { /* ignore */ }
+        },
         onClose: () => clearAll(),
         onExpand: () => {
           if (runtime.mode !== 'popover' || runtime.selection === null) return
@@ -1019,7 +1065,7 @@ export function apply(ctx) {
          *
          * 用 add(key,'manual') 而不是 toggle：notice 形态下用户点的是
          * 「要收下它」，不是「切换状态」。gloss 留空 —— 我们确实没有释义，
-         * 不编一个出来（CETgo 口径）。管理台会给它「未收录」徽章。
+         * 不编一个出来（不假装给释义）。管理台会给它「未收录」徽章。
          */
         onSaveMiss: () => {
           const key = runtime.missKey
@@ -1065,6 +1111,24 @@ export function apply(ctx) {
     }))
 
     dispose.push(slots.inject('shell.overlay', register))
+
+    // 阅读台：main 面板 + 侧边栏图标共用同一个 id。
+    // main 是 keyed 插槽：点侧边栏这一项时，宿主按这个 key 切中央面板。
+    const READER_PANEL_ID = 'hover-dict-reader'
+    try {
+      dispose.push(slots.inject('main', () => slots.register({
+        name: 'main',
+        key: READER_PANEL_ID,
+      }, ReaderPanel)))
+      dispose.push(slots.inject('sidebar.panellist', () => slots.register({
+        name: 'sidebar.panellist',
+        id: READER_PANEL_ID,
+        order: 40,
+        label: () => '阅读台',
+      }, ReaderIcon)))
+    } catch (error) {
+      warn('阅读台面板挂载失败（不影响查词）', error)
+    }
 
     // 设置页：注册到设置面板左侧导航（和你看到的「通用设置 / 模型 / 费用」并列）。
     //
@@ -1215,6 +1279,23 @@ export function apply(ctx) {
         })
         .catch(() => { /* 拿不到就算了 */ })
     } catch { /* ignore */ }
+    const syncTranslateReady = () => {
+      try {
+        fetch('/api/dsh-hover-dict/translate/api')
+          .then((res) => (res.ok ? res.json() : null))
+          .then((data) => {
+            runtime.translateReady = data?.configured === true
+            notify()
+          })
+          .catch(() => { /* 拿不到就按未配置处理 */ })
+      } catch { /* ignore */ }
+    }
+    syncTranslateReady()
+    try {
+      const onApiChanged = () => syncTranslateReady()
+      window?.addEventListener?.('dsh-hover-dict:translate-api-changed', onApiChanged)
+      dispose.push(() => window?.removeEventListener?.('dsh-hover-dict:translate-api-changed', onApiChanged))
+    } catch { /* ignore */ }
     void ensureRoots()
     void setupWordbook()
 
@@ -1277,6 +1358,12 @@ export function OverlayHost(props) {
       key: 'markers',
       marks,
       appearance: ux?.appearance,
+    }))
+
+    children.push(h(MarkTogglePill, {
+      key: 'mark-toggle',
+      on: ux?.appearance?.markWords !== false,
+      onToggle: () => actions.onToggleMark?.(),
     }))
 
     if (mode === 'popover' && placement && result) {

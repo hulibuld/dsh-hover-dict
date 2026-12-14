@@ -6,3 +6,6 @@ node_modules/
 data/youdao-cookie.json
 youdao-cookie.json
 交接文档.md
+
+# 内部交接文档，不上传
+docs/交接.md

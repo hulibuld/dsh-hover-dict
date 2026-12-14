@@ -1,23 +1,35 @@
 {
   "schema": 1,
-  "builtAt": "2026-10-30T10:42:50.011Z",
-  "entries": 20499,
+  "builtAt": "2026-12-13T16:41:05.879Z",
+  "entries": 57590,
   "examples": 8960,
+  "added": 3556,
+  "baseEntries": 54034,
+  "basePreserved": true,
+  "bytes": 7864272,
+  "sizeMB": 7.5,
+  "sizeMBDecimal": 7.86,
+  "targetMB": [
+    6.5,
+    7.5
+  ],
+  "targetBytes": [
+    6815744,
+    7864320
+  ],
+  "withinTarget": true,
   "sources": [
     "ECDICT",
-    "Tatoeba"
+    "Tatoeba",
+    "AITD"
   ],
   "licenses": {
     "ecdict": "MIT",
-    "tatoeba": "CC-BY-2.0-FR"
+    "tatoeba": "CC-BY-2.0-FR",
+    "aitd": "CC BY-NC-SA 4.0"
   },
-  "corpus": {
-    "pairs": 77584,
-    "tier": "zh5 en1/70 f2000 ex2",
-    "zhSenseCap": 5,
-    "enDefCap": 1,
-    "enDefFrqMax": 2000,
-    "exMax": 2
-  },
-  "roots": 6374
+  "addedBySource": {
+    "ecdict": 1677,
+    "aitd": 1879
+  }
 }

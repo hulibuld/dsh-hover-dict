@@ -214,7 +214,7 @@ export function CardRoot(props) {
     // 词库查不到，但有释义快照（导入/有道抓回来的）→ 直接展示快照
     children.push(h('div', { key: 'gloss', className: 'hd-zh', style: { marginTop: 2 } }, String(props.gloss).trim()))
   } else {
-    // 词库未收录：老实说查不到，不假装给释义（CETgo 口径，设计 §E2）。
+    // 词库未收录：老实说查不到，不假装给释义（设计 §E2 的口径）。
     // 「仍要收藏」复用现成的 onToggleStar —— 收藏后 gloss 留空，
     // 管理台会显示未收录徽章（t2 已做）。已在生词本时这句改成状态提示。
     children.push(h(MissNotice, {
@@ -288,15 +288,6 @@ export function CardRoot(props) {
       forms: entry.forms.map(([form]) => form),
     }))
   }
-  // AI 语境解释（模仿 Soak 词卡）：本地词典给通用释义，这里让模型结合当前句子
-  // 讲清「这个词在这句话里到底什么意思」。默认不触发，用户点按钮才花 token。
-  children.push(h(ExplainBlock, {
-    key: 'explain',
-    word: props.word ?? '',
-    sentence: props.contextSentence ?? '',
-    explain: props.explain,
-    onExplain: props.onExplain,
-  }))
   if (entry.tagsLabel.length > 0) {
     children.push(h('div', { key: 'tags', className: 'hd-tags' },
       entry.tagsLabel.map((tag) => h('span', { key: tag, className: 'hd-tag' }, tag))))
@@ -363,7 +354,7 @@ export function Examples(props) {
 }
 
 /**
- * AI 语境解释区块（模仿 Soak 词卡）。
+ * AI 语境解释区块。
  *
  * 本地词典只能给通用释义，「这个词在这句话里到底什么意思」要结合上下文。
  * 这里放一个按钮，点了才请求宿主 llm；返回前显示「思考中」，返回后摊成纯文本。

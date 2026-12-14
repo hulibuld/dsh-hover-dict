@@ -43,6 +43,37 @@ const CSS = `
   z-index: 9999;
   contain: layout style;
 }
+[${UI_ATTR}] .hd-dict-toggle {
+  position: fixed;
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  border-radius: 50%;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.35));
+  background: radial-gradient(circle at 32% 26%, color-mix(in srgb, var(--dsw-alias-bg-overlay, #fff) 90%, white) 0%, var(--dsw-alias-bg-overlay, #fff) 52%, var(--dsw-alias-bg-layer-2, rgba(127,127,127,.12)) 100%);
+  box-shadow: 0 8px 22px rgba(0,0,0,.16), inset 0 1px 0 rgba(255,255,255,.6);
+  color: var(--dsw-alias-label-secondary, #666);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 650;
+  cursor: pointer;
+  user-select: none;
+  touch-action: none;
+}
+[${UI_ATTR}] .hd-dict-toggle.on {
+  color: var(--dsw-alias-state-error-primary, #e5484d);
+}
+[${UI_ATTR}] .hd-dict-toggle .dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: .9;
+}
+[${UI_ATTR}] .hd-dict-toggle .label { font-size: 10px; line-height: 1; opacity: .8 }
 [${UI_ATTR}] .hd-pop {
   position: fixed;
   pointer-events: auto;
@@ -322,6 +353,96 @@ export function MarkerLayerHost(props) {
   const marks = Array.isArray(props?.marks) ? props.marks : []
   if (marks.length === 0) return null
   return h(MarkerLayer, { marks, appearance })
+}
+
+/**
+ * 悬浮的「标红开关」：一键关闭/开启生词着色。
+ *
+ * 只切换 markWords；释义、卡片、生词本、复习都不受影响。
+ *
+ * @param {{ on?: boolean, onToggle?: () => void }} props
+ * @returns {import('react').ReactElement}
+ */
+export function MarkTogglePill(props) {
+  const SIZE = 42
+  const MARGIN = 14
+  const STORE = 'dsh-hover-dict:markBall'
+  const readPos = () => {
+    try {
+      const raw = window?.localStorage?.getItem(STORE)
+      const parsed = raw ? JSON.parse(raw) : null
+      if (parsed && Number.isFinite(parsed.x) && Number.isFinite(parsed.y)) return { x: parsed.x, y: parsed.y }
+    } catch { /* ignore */ }
+    return {
+      x: (window?.innerWidth ?? 1200) - SIZE - 18,
+      y: (window?.innerHeight ?? 800) - SIZE - 104,
+    }
+  }
+  const clamp = (x, y) => {
+    const w = window?.innerWidth ?? 1200
+    const h = window?.innerHeight ?? 800
+    return {
+      x: Math.min(Math.max(x, MARGIN), w - SIZE - MARGIN),
+      y: Math.min(Math.max(y, MARGIN), h - SIZE - MARGIN),
+    }
+  }
+  const [pos, setPos] = useState(() => clamp(readPos().x, readPos().y))
+  const [drag, setDrag] = useState(null)
+
+  useEffect(() => {
+    try { window?.localStorage?.setItem(STORE, JSON.stringify(pos)) } catch { /* ignore */ }
+  }, [pos.x, pos.y])
+
+  useEffect(() => {
+    const onResize = () => setPos((current) => clamp(current.x, current.y))
+    window?.addEventListener?.('resize', onResize)
+    return () => window?.removeEventListener?.('resize', onResize)
+  }, [])
+
+  useEffect(() => {
+    if (drag === null) return undefined
+    const move = (event) => {
+      const next = clamp(drag.fromX + event.clientX - drag.atX, drag.fromY + event.clientY - drag.atY)
+      drag.moved = Math.max(drag.moved, Math.hypot(event.clientX - drag.atX, event.clientY - drag.atY))
+      setPos(next)
+    }
+    const up = () => {
+      const moved = drag.moved
+      setDrag(null)
+      if (moved < 6) props?.onToggle?.()
+    }
+    window?.addEventListener?.('pointermove', move)
+    window?.addEventListener?.('pointerup', up)
+    const cancel = () => setDrag(null)
+    window?.addEventListener?.('pointercancel', up)
+    window?.addEventListener?.('blur', cancel)
+    return () => {
+      window?.removeEventListener?.('pointermove', move)
+      window?.removeEventListener?.('pointerup', up)
+      window?.removeEventListener?.('pointercancel', up)
+      window?.removeEventListener?.('blur', cancel)
+    }
+  }, [drag])
+
+  const on = props?.on !== false
+  return h('button', {
+    type: 'button',
+    className: 'hd-dict-toggle' + (on ? ' on' : ''),
+    title: on ? '标红已开：拖动可移位，点一下关闭' : '标红已关：拖动可移位，点一下开启',
+    'aria-pressed': on,
+    style: { left: pos.x + 'px', top: pos.y + 'px', width: SIZE + 'px', height: SIZE + 'px' },
+    onMouseDown: (event) => { event.preventDefault(); event.stopPropagation() },
+    onPointerDown: (event) => {
+      if (event.button !== 0) return
+      event.preventDefault()
+      event.stopPropagation()
+      setDrag({ atX: event.clientX, atY: event.clientY, fromX: pos.x, fromY: pos.y, moved: 0 })
+    },
+    onClick: (event) => { event.preventDefault(); event.stopPropagation() },
+  }, [
+    h('span', { key: 'dot', className: 'dot' }),
+    h('span', { key: 'label', className: 'label' }, on ? '标红' : '关'),
+  ])
 }
 
 /**

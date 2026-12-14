@@ -23,10 +23,10 @@
 
 import { randomUUID } from 'node:crypto'
 import {
-  chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync,
+  chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { gzipSync } from 'node:zlib'
 import z from '@deepseek-ai/schemastery'
@@ -348,10 +348,14 @@ export function createHandler(options) {
       const isTranslate = rawTail0 === 'translate'
 
       // 每个尾段允许的方法。不在表里的一律只读（GET/HEAD）。
-      const WRITE_ROUTES = {
-        translate: ['POST'],
-        explain: ['POST'],
-        'youdao/cookie': ['POST', 'DELETE'],
+  const WRITE_ROUTES = {
+    translate: ['POST'],
+    explain: ['POST'],
+    'reader/dir': ['POST'],
+    'reader/file': ['GET', 'POST'],
+    'translate/api': ['GET', 'POST'],
+    'translate/models': ['POST'],
+    'youdao/cookie': ['POST', 'DELETE'],
         'youdao/sync': ['POST'],
         'youdao/login/start': ['POST'],
         'youdao/login/cancel': ['POST'],
@@ -390,12 +394,30 @@ export function createHandler(options) {
       // 为什么不用 @deepseek-ai/dsh-experimental-translator：那个 bundle 默认关闭，
       // 用户没开就没法翻译。而 llm 是宿主必然挂载的核心服务，用它更可靠。
       if (tail === 'translate' && method === 'POST') {
-        return handleTranslate(req, res, llm)
+        return handleTranslate(req, res, llm, dataDir, logger)
+      }
+
+      if (tail === 'translate/api') {
+        return handleTranslateApi(req, res, method, dataDir, logger)
+      }
+      if (tail === 'translate/models' && method === 'POST') {
+        return handleTranslateModels(res, dataDir, logger)
       }
 
       // 语境解释：同样走宿主 llm，只是提示词不同（用户点「AI 语境解释」才触发）。
       if (tail === 'explain' && method === 'POST') {
         return handleExplain(req, res, llm)
+      }
+
+      // ── 阅读台：用户指定文件夹，只列/读 .md 与 .txt ──
+      if (tail === 'reader/dir') {
+        return handleReaderDir(req, res, method, dataDir, logger)
+      }
+      if (tail === 'reader/list') {
+        return handleReaderList(res, method, dataDir, logger)
+      }
+      if (tail === 'reader/file') {
+        return handleReaderFile(req, res, method, url, dataDir, logger)
       }
 
       // ── 有道同步四路由（设计 v2 §D2）──
@@ -512,7 +534,315 @@ export function createHandler(options) {
  * 请求体：{ text: string, target?: string }
  * 响应体：{ ok: true, text: '<译文>' } 或 { ok: false, error: { code, message } }
  */
-async function handleTranslate(req, res, llm) {
+/* ── 阅读台：文件夹与文件读取 ───────────────────────────────────────── */
+
+const READER_DIR_FILE = 'reader-dir.txt'
+const READER_MAX_BYTES = 8 * 1024 * 1024
+const READER_MAX_FILES = 300
+const READER_EXTS = new Set(['.md', '.txt'])
+
+function readerDirOf(dataDir) {
+  try {
+    const file = join(dataDir, READER_DIR_FILE)
+    if (!existsSync(file)) return ''
+    return readFileSync(file, 'utf8').trim()
+  } catch {
+    return ''
+  }
+}
+
+function isValidReaderDir(dir) {
+  if (typeof dir !== 'string' || dir.trim() === '' || !isAbsolute(dir)) return false
+  try {
+    return statSync(dir).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+function writeReaderDir(dataDir, dir) {
+  const file = join(dataDir, READER_DIR_FILE)
+  writeFileSync(file, dir, { encoding: 'utf8', mode: 0o600 })
+  try { chmodSync(file, 0o600) } catch { /* ignore */ }
+}
+
+function listReaderFiles(dir) {
+  const entries = readdirSync(dir, { withFileTypes: true })
+  const files = []
+  for (const entry of entries) {
+    if (!entry.isFile()) continue
+    const ext = entry.name.slice(entry.name.lastIndexOf('.')).toLowerCase()
+    if (!READER_EXTS.has(ext)) continue
+    try {
+      const info = statSync(join(dir, entry.name))
+      files.push({ name: entry.name, size: info.size, mtime: info.mtimeMs })
+    } catch { /* 单个文件读不到就跳过 */ }
+  }
+  files.sort((a, b) => b.mtime - a.mtime)
+  return files.slice(0, READER_MAX_FILES)
+}
+
+function resolveReaderFile(dir, name) {
+  if (typeof name !== 'string' || name === '') return null
+  if (name.includes('/') || name.includes('\\') || name.includes('..')) return null
+  const ext = name.slice(name.lastIndexOf('.')).toLowerCase()
+  if (!READER_EXTS.has(ext)) return null
+  const root = resolve(dir)
+  const file = resolve(root, name)
+  if (file !== join(root, name)) return null
+  if (!file.startsWith(root + sep)) return null
+  try {
+    const info = statSync(file)
+    if (!info.isFile() || info.size > READER_MAX_BYTES) return null
+    return { file, size: info.size, mtime: info.mtimeMs }
+  } catch {
+    return null
+  }
+}
+
+async function handleReaderDir(req, res, method, dataDir, logger) {
+  if (method === 'GET' || method === 'HEAD') {
+    return sendJson(res, 200, { ok: true, dir: readerDirOf(dataDir) }, method === 'HEAD')
+  }
+  const body = await readJsonBody(req)
+  const dir = typeof body?.dir === 'string' ? body.dir.trim() : ''
+  if (!isValidReaderDir(dir)) {
+    return sendError(res, 400, 'E_READER_DIR', '请填写一个存在的文件夹绝对路径', false)
+  }
+  try {
+    writeReaderDir(dataDir, dir)
+    logger.warn?.(`[dsh-hover-dict] 阅读台文件夹已设置：${dir}`)
+    return sendJson(res, 200, { ok: true, dir }, false)
+  } catch (error) {
+    return sendError(res, 500, 'E_READER_DIR_WRITE', `保存失败：${error?.message ?? error}`, false)
+  }
+}
+
+function handleReaderList(res, method, dataDir, logger) {
+  const dir = readerDirOf(dataDir)
+  if (dir === '') return sendJson(res, 200, { ok: true, dir: '', files: [] }, method === 'HEAD')
+  if (!isValidReaderDir(dir)) {
+    return sendError(res, 409, 'E_READER_DIR', '设置的阅读台文件夹不存在，请重新设置', method === 'HEAD')
+  }
+  try {
+    return sendJson(res, 200, { ok: true, dir, files: listReaderFiles(dir) }, method === 'HEAD')
+  } catch (error) {
+    logger.warn?.(`[dsh-hover-dict] 阅读台列目录失败：${error?.message ?? error}`)
+    return sendError(res, 503, 'E_READER_LIST', '读取文件夹失败', method === 'HEAD')
+  }
+}
+
+async function handleReaderFile(req, res, method, url, dataDir, logger) {
+  const dir = readerDirOf(dataDir)
+  if (dir === '' || !isValidReaderDir(dir)) {
+    return sendError(res, 409, 'E_READER_DIR', '请先在阅读台设置文件夹', method === 'HEAD')
+  }
+  if (method === 'POST') {
+    return handleReaderSave(req, res, dir, logger)
+  }
+  const name = url.searchParams.get('name') ?? ''
+  const resolved = resolveReaderFile(dir, name)
+  if (resolved === null) {
+    return sendError(res, 404, 'E_READER_FILE', '文件不存在，或不是 .md/.txt，或超过 8MB', method === 'HEAD')
+  }
+  try {
+    const bytes = readFileSync(resolved.file)
+    return sendJson(res, 200, {
+      ok: true,
+      name,
+      size: resolved.size,
+      mtime: resolved.mtime,
+      bytes: bytes.toString('base64'),
+    }, method === 'HEAD')
+  } catch (error) {
+    logger.warn?.(`[dsh-hover-dict] 阅读台读文件失败：${error?.message ?? error}`)
+    return sendError(res, 503, 'E_READER_READ', '读取文件失败', method === 'HEAD')
+  }
+}
+
+/**
+ * 把编辑后的正文原地写回用户磁盘上的原文件。
+ *
+ * 安全与一致性：
+ *   - 复用 resolveReaderFile 的路径校验（禁 `..`、禁分隔符、只认 .md/.txt），
+ *     解析后必须仍在阅读台目录内，杜绝路径穿越写到别处；
+ *   - 先写同目录临时文件、再用 rename 原子替换，避免写到一半把原文件写坏；
+ *   - 带上客户端打开时的 mtime 做冲突检测：文件若已被别的程序改过，拒绝覆盖并提示重开。
+ *
+ * 请求体：{ name: string, content: string, mtime?: number }
+ */
+async function handleReaderSave(req, res, dir, logger) {
+  const body = await readJsonBody(req)
+  const name = typeof body?.name === 'string' ? body.name : ''
+  const content = typeof body?.content === 'string' ? body.content : null
+  if (content === null) {
+    return sendError(res, 400, 'E_READER_BODY', '缺少要保存的内容', false)
+  }
+  const resolved = resolveReaderFile(dir, name)
+  if (resolved === null) {
+    return sendError(res, 404, 'E_READER_FILE', '文件不存在，或不是 .md/.txt', false)
+  }
+  const bytes = Buffer.from(content, 'utf8')
+  if (bytes.length > READER_MAX_BYTES) {
+    return sendError(res, 413, 'E_READER_TOO_BIG', '内容超过 8MB，无法保存', false)
+  }
+  try {
+    const info = statSync(resolved.file)
+    const expectedMtime = Number(body?.mtime)
+    if (Number.isFinite(expectedMtime) && expectedMtime > 0 && Math.abs(info.mtimeMs - expectedMtime) > 1) {
+      return sendError(res, 409, 'E_READER_CONFLICT', '文件已被其他程序修改，请重新打开后再编辑', false)
+    }
+    const tmp = `${resolved.file}.dsh-hover-dict.${process.pid}.${Date.now()}.tmp`
+    try {
+      writeFileSync(tmp, bytes, { mode: info.mode })
+      renameSync(tmp, resolved.file)
+    } catch (error) {
+      try { unlinkSync(tmp) } catch { /* 清理失败忽略 */ }
+      throw error
+    }
+    try { chmodSync(resolved.file, info.mode) } catch { /* ignore */ }
+    const after = statSync(resolved.file)
+    logger.warn?.(`[dsh-hover-dict] 阅读台保存：${name}（${after.size} 字节）`)
+    return sendJson(res, 200, { ok: true, name, size: after.size, mtime: after.mtimeMs }, false)
+  } catch (error) {
+    logger.warn?.(`[dsh-hover-dict] 阅读台保存失败：${error?.message ?? error}`)
+    return sendError(res, 503, 'E_READER_WRITE', '保存失败：请检查文件是否可写', false)
+  }
+}
+
+/* ── 用户自填翻译 API（OpenAI / Anthropic） ─────────────────────────── */
+
+const TRANSLATE_API_FILE = 'translate-api.json'
+const TRANSLATE_API_DEFAULTS = {
+  openai: 'https://api.openai.com/v1',
+  anthropic: 'https://api.anthropic.com/v1',
+}
+
+function readTranslateApi(dataDir) {
+  try {
+    const file = join(dataDir, TRANSLATE_API_FILE)
+    if (!existsSync(file)) return null
+    const parsed = JSON.parse(readFileSync(file, 'utf8'))
+    if (!parsed || typeof parsed !== 'object') return null
+    const protocol = parsed.protocol === 'anthropic' ? 'anthropic' : 'openai'
+    const key = typeof parsed.key === 'string' ? parsed.key.trim() : ''
+    const baseUrl = typeof parsed.baseUrl === 'string' && parsed.baseUrl.trim() !== ''
+      ? parsed.baseUrl.trim().replace(/\/+$/, '')
+      : TRANSLATE_API_DEFAULTS[protocol]
+    const models = Array.isArray(parsed.models)
+      ? parsed.models.filter((item) => typeof item === 'string' && item.trim() !== '').slice(0, 200)
+      : []
+    if (key === '' || models.length === 0) return null
+    return { protocol, key, baseUrl, models }
+  } catch {
+    return null
+  }
+}
+
+function publicTranslateApi(dataDir) {
+  const config = readTranslateApi(dataDir)
+  if (config === null) return { configured: false, protocol: 'openai', baseUrl: '', hasKey: false, keyMask: '', models: [] }
+  return {
+    configured: true,
+    protocol: config.protocol,
+    baseUrl: config.baseUrl,
+    hasKey: true,
+    keyMask: config.key.length > 8 ? `${config.key.slice(0, 4)}…${config.key.slice(-4)}` : '••••',
+    models: config.models,
+  }
+}
+
+async function handleTranslateApi(req, res, method, dataDir, logger) {
+  if (method === 'GET' || method === 'HEAD') {
+    return sendJson(res, 200, { ok: true, ...publicTranslateApi(dataDir) }, method === 'HEAD')
+  }
+  const body = await readJsonBody(req)
+  const protocol = body?.protocol === 'anthropic' ? 'anthropic' : 'openai'
+  const baseUrl = typeof body?.baseUrl === 'string' && body.baseUrl.trim() !== ''
+    ? body.baseUrl.trim().replace(/\/+$/, '')
+    : TRANSLATE_API_DEFAULTS[protocol]
+  const key = typeof body?.key === 'string' ? body.key.trim() : ''
+  const models = Array.isArray(body?.models)
+    ? body.models.filter((item) => typeof item === 'string' && item.trim() !== '').slice(0, 200)
+    : []
+  if (key === '') return sendError(res, 400, 'E_TRANSLATE_KEY', '请填写 API Key', false)
+  if (models.length === 0) return sendError(res, 400, 'E_TRANSLATE_MODEL', '请至少选择一个模型', false)
+  try {
+    const file = join(dataDir, TRANSLATE_API_FILE)
+    writeFileSync(file, JSON.stringify({ protocol, baseUrl, key, models }, null, 2), { encoding: 'utf8', mode: 0o600 })
+    try { chmodSync(file, 0o600) } catch { /* ignore */ }
+    logger.warn?.(`[dsh-hover-dict] 翻译 API 已保存：${protocol} / ${baseUrl}`)
+    return sendJson(res, 200, { ok: true, ...publicTranslateApi(dataDir) }, false)
+  } catch (error) {
+    return sendError(res, 500, 'E_TRANSLATE_SAVE', `保存失败：${error?.message ?? error}`, false)
+  }
+}
+
+async function fetchTranslateModels(config) {
+  const url = `${config.baseUrl}/models${config.protocol === 'anthropic' ? '?limit=1000' : ''}`
+  const headers = config.protocol === 'anthropic'
+    ? { 'x-api-key': config.key, 'anthropic-version': '2023-06-01', accept: 'application/json' }
+    : { authorization: `Bearer ${config.key}`, accept: 'application/json' }
+  const response = await fetch(url, { method: 'GET', headers })
+  const text = await response.text()
+  if (!response.ok) throw new Error(`${url} 返回 HTTP ${response.status}`)
+  const payload = JSON.parse(text)
+  const rows = Array.isArray(payload?.data) ? payload.data : Array.isArray(payload?.models) ? payload.models : []
+  return rows
+    .map((row) => (typeof row === 'string' ? row : row?.id))
+    .filter((id) => typeof id === 'string' && id !== '')
+}
+
+async function handleTranslateModels(res, dataDir, logger) {
+  const config = readTranslateApi(dataDir)
+  if (config === null) return sendError(res, 409, 'E_TRANSLATE_API', '请先填写并保存 API 配置', false)
+  try {
+    const models = await fetchTranslateModels(config)
+    return sendJson(res, 200, { ok: true, models }, false)
+  } catch (error) {
+    logger.warn?.(`[dsh-hover-dict] 获取模型失败：${error?.message ?? error}`)
+    return sendError(res, 502, 'E_TRANSLATE_MODELS', `获取模型失败：${error?.message ?? error}`, false)
+  }
+}
+
+async function translateWithUserApi(config, text) {
+  const model = config.models[0]
+  if (config.protocol === 'anthropic') {
+    const response = await fetch(`${config.baseUrl}/messages`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-api-key': config.key,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: 1024,
+        temperature: 0,
+        messages: [{ role: 'user', content: [{ type: 'text', text: `把下面的英文翻译成简体中文。只输出译文，不要解释、不要加引号。\n\n${text}` }] }],
+      }),
+    })
+    const payload = await response.json().catch(() => null)
+    if (!response.ok) throw new Error(payload?.error?.message ?? `HTTP ${response.status}`)
+    const blocks = Array.isArray(payload?.content) ? payload.content : []
+    return blocks.filter((block) => block?.type === 'text').map((block) => block.text).join('').trim()
+  }
+  const response = await fetch(`${config.baseUrl}/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${config.key}` },
+    body: JSON.stringify({
+      model,
+      temperature: 0,
+      max_tokens: 1024,
+      messages: [{ role: 'user', content: `把下面的英文翻译成简体中文。只输出译文，不要解释、不要加引号。\n\n${text}` }],
+    }),
+  })
+  const payload = await response.json().catch(() => null)
+  if (!response.ok) throw new Error(payload?.error?.message ?? `HTTP ${response.status}`)
+  return String(payload?.choices?.[0]?.message?.content ?? '').trim()
+}
+
+async function handleTranslate(req, res, llm, dataDir, logger) {
   const body = await readJsonBody(req)
   const text = typeof body?.text === 'string' ? body.text.trim() : ''
   if (text === '') {
@@ -520,6 +850,20 @@ async function handleTranslate(req, res, llm) {
   }
   if (text.length > 1200) {
     return sendError(res, 400, 'E_TOO_LONG', '这段话太长了，请分几次选', false)
+  }
+
+  const userApi = readTranslateApi(dataDir)
+  if (userApi !== null) {
+    try {
+      const translated = await translateWithUserApi(userApi, text)
+      if (translated === '') {
+        return sendError(res, 502, 'E_TRANSLATE_EMPTY', '模型没有返回译文', false)
+      }
+      return sendJson(res, 200, { ok: true, text: translated }, false)
+    } catch (error) {
+      logger.warn?.(`[dsh-hover-dict] 用户翻译 API 失败：${error?.message ?? error}`)
+      return sendError(res, 502, 'E_TRANSLATE_FAILED', `翻译失败：${error?.message ?? error}`, false)
+    }
   }
 
   if (!llm || typeof llm.stream !== 'function') {

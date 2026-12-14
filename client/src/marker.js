@@ -411,7 +411,9 @@ export function collectTextNodes(doc, root) {
 export function resolveRoots(doc, root) {
   if (Array.isArray(root)) return root.filter(Boolean)
   if (root === null || root === undefined) {
-    return collectBySelector(doc, SELECTORS.allowedRoot)
+    const chat = collectBySelector(doc, SELECTORS.allowedRoot)
+    const reader = collectBySelector(doc, SELECTORS.readerRoot)
+    return [...chat, ...reader]
   }
   if (typeof root === 'string') return collectBySelector(doc, root)
   if (typeof root === 'object') return [root]
