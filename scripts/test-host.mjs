@@ -1188,6 +1188,14 @@ console.log('\n[7] 词库缺失与禁用')
       body: JSON.stringify({ name: 'skip.pdf', content: 'x', mtime: 0 }),
     })
     record('非 .md/.txt 保存被拒 → 404', badExt.status === 404, `status=${badExt.status}`)
+
+    const noteInfo = await (await fetch(`${rServer.origin}/reader/file?name=note.txt`)).json()
+    const bigText = 'A'.repeat(400 * 1024)
+    const bigRes = await fetch(`${rServer.origin}/reader/file`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'note.txt', content: bigText, mtime: noteInfo.mtime }),
+    })
+    record('超过 256KB 的内容也能保存', bigRes.status === 200 && statSync(join(articleDir, 'note.txt')).size === bigText.length, `status=${bigRes.status}`)
   } finally {
     await rServer.close()
     rmSync(readerHome, { recursive: true, force: true })

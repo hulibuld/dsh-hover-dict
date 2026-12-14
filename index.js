@@ -352,7 +352,7 @@ export function createHandler(options) {
     translate: ['POST'],
     explain: ['POST'],
     'reader/dir': ['POST'],
-    'reader/file': ['GET', 'POST'],
+    'reader/file': ['GET', 'HEAD', 'POST'],
     'translate/api': ['GET', 'POST'],
     'translate/models': ['POST'],
     'youdao/cookie': ['POST', 'DELETE'],
@@ -672,7 +672,7 @@ async function handleReaderFile(req, res, method, url, dataDir, logger) {
  * 请求体：{ name: string, content: string, mtime?: number }
  */
 async function handleReaderSave(req, res, dir, logger) {
-  const body = await readJsonBody(req)
+  const body = await readJsonBody(req, READER_MAX_BYTES * 3)
   const name = typeof body?.name === 'string' ? body.name : ''
   const content = typeof body?.content === 'string' ? body.content : null
   if (content === null) {
@@ -1038,13 +1038,13 @@ async function listTranslateTargets(llm) {
 }
 
 /** 读请求体 JSON。体积上限 256 KB。 */
-function readJsonBody(req) {
+function readJsonBody(req, maxBytes = 256 * 1024) {
   return new Promise((done) => {
     const chunks = []
     let size = 0
     req.on('data', (chunk) => {
       size += chunk.length
-      if (size > 256 * 1024) { done(null); req.destroy(); return }
+      if (size > maxBytes) { done(null); req.destroy(); return }
       chunks.push(chunk)
     })
     req.on('end', () => {
